@@ -8,7 +8,8 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 -- Stores registered ESP32 devices
 CREATE TABLE devices (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    device_key TEXT UNIQUE NOT NULL,
+    user_id UUID,
     name TEXT NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -23,6 +24,11 @@ CREATE TABLE device_state (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
     feed_weight_g INTEGER NOT NULL DEFAULT 0,
+    hopper_cm REAL,
+    hopper_percent REAL,
+    scale_ok BOOLEAN DEFAULT true,
+    trough_low BOOLEAN DEFAULT false,
+    reservoir_dry BOOLEAN DEFAULT false,
     hopper_status TEXT NOT NULL CHECK (hopper_status IN ('full', 'low', 'empty', 'error')),
     reservoir_status TEXT NOT NULL CHECK (reservoir_status IN ('ok', 'low', 'error')),
     trough_status TEXT NOT NULL CHECK (trough_status IN ('ok', 'low', 'error')),
@@ -52,7 +58,7 @@ CREATE TABLE schedules (
 CREATE TABLE commands (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-    type TEXT NOT NULL CHECK (type IN ('feed_now', 'refill_water')),
+    type TEXT NOT NULL CHECK (type IN ('feed_now', 'refill_water', 'emergency_stop', 'reset_faults', 'tare_scale')),
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'rejected', 'done', 'failed')),
     reason TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -284,3 +290,14 @@ CREATE TRIGGER update_commands_updated_at
     BEFORE UPDATE ON commands
     FOR EACH ROW
     EXECUTE FUNCTION update_updated_at_column();
+
+-- Seed initial device row (idempotent — safe to re-run)
+-- user_id is NULL until the farmer signs up and associates this device with
+-- their account via the mobile app or Supabase dashboard.
+INSERT INTO devices (device_key, user_id, name)
+VALUES (
+    '00000000-0000-0000-0000-000000000000',
+    NULL,
+    'CoopControl ESP32'
+)
+ON CONFLICT (device_key) DO NOTHING;

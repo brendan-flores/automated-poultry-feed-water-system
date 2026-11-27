@@ -7,6 +7,8 @@ class SupabaseClient {
   static SupabaseClient? _instance;
   static Supabase? _client;
 
+  static String? deviceId;
+
   SupabaseClient._();
 
   static SupabaseClient get instance {
@@ -23,6 +25,10 @@ class SupabaseClient {
     );
     final supabaseAnonKey = const String.fromEnvironment(
       AppConstants.supabaseAnonKeyKey,
+      defaultValue: '',
+    );
+    deviceId = const String.fromEnvironment(
+      AppConstants.deviceIdKey,
       defaultValue: '',
     );
 

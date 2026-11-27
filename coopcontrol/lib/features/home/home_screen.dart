@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/theme/app_theme.dart';
+import '../../core/supabase/supabase_client.dart';
 import '../../data/models/device_state.dart';
 import '../../data/repositories/device_state_repository.dart';
 import '../../data/repositories/command_repository.dart';
@@ -654,6 +655,7 @@ class HomeScreen extends ConsumerWidget {
   Widget _buildActionButtons(BuildContext context, WidgetRef ref, DeviceState state) {
     final canFeed = state.canFeed();
     final canRefill = state.canRefillWater();
+    final supabase = SupabaseClient.client;
 
     return Column(
       children: [
@@ -698,6 +700,47 @@ class HomeScreen extends ConsumerWidget {
                     Text('Refill Water'),
                   ],
                 ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: AppTheme.spaceSm),
+        // Safety control row: Emergency Stop, Reset Faults, Tare Scale
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: supabase != null ? () => _sendCommand(context, ref, 'emergency_stop') : null,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.error,
+                  minimumSize: const Size(0, 54),
+                ),
+                icon: const Icon(Icons.power, size: 20),
+                label: const Text('Emergency Stop'),
+              ),
+            ),
+            const SizedBox(width: AppTheme.spaceMd),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: supabase != null ? () => _sendCommand(context, ref, 'reset_faults') : null,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.primary,
+                  minimumSize: const Size(0, 54),
+                ),
+                icon: const Icon(Icons.refresh, size: 20),
+                label: const Text('Reset Faults'),
+              ),
+            ),
+            const SizedBox(width: AppTheme.spaceMd),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: supabase != null ? () => _sendCommand(context, ref, 'tare_scale') : null,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.secondary,
+                  minimumSize: const Size(0, 54),
+                ),
+                icon: const Icon(Icons.scale, size: 20),
+                label: const Text('Tare Scale'),
               ),
             ),
           ],
@@ -786,6 +829,41 @@ class HomeScreen extends ConsumerWidget {
         },
       ),
     );
+  }
+
+  /// Send a command to the ESP32 via the Supabase commands table
+  Future<void> _sendCommand(BuildContext context, WidgetRef ref, String type) async {
+    final supabase = SupabaseClient.client;
+    final deviceId = SupabaseClient.deviceId;
+
+    if (supabase == null || deviceId == null || deviceId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Supabase not configured — cannot send command')),
+      );
+      return;
+    }
+
+    try {
+      final response = await supabase
+          .from('commands')
+          .insert({
+            'device_id': deviceId,
+            'type': type,
+            'status': 'pending',
+          });
+
+      if (response.error != null) {
+        throw Exception(response.error!.message);
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Command sent: $type')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to send command: $e')),
+      );
+    }
   }
 
   String _formatSystemState(SystemState state) {
