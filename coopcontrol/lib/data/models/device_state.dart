@@ -2,6 +2,7 @@
 /// Represents the current state of the ESP32 device
 class DeviceState {
   final int feedWeightG;
+  final double? hopperPercent;
   final HopperStatus hopperStatus;
   final ReservoirStatus reservoirStatus;
   final TroughStatus troughStatus;
@@ -10,6 +11,7 @@ class DeviceState {
 
   const DeviceState({
     required this.feedWeightG,
+    this.hopperPercent,
     required this.hopperStatus,
     required this.reservoirStatus,
     required this.troughStatus,
@@ -20,6 +22,7 @@ class DeviceState {
   factory DeviceState.fromJson(Map<String, dynamic> json) {
     return DeviceState(
       feedWeightG: json['feed_weight_g'] as int,
+      hopperPercent: (json['hopper_percent'] as num?)?.toDouble(),
       hopperStatus: HopperStatus.fromString(json['hopper_status'] as String),
       reservoirStatus: ReservoirStatus.fromString(json['reservoir_status'] as String),
       troughStatus: TroughStatus.fromString(json['trough_status'] as String),
@@ -31,6 +34,7 @@ class DeviceState {
   Map<String, dynamic> toJson() {
     return {
       'feed_weight_g': feedWeightG,
+      if (hopperPercent != null) 'hopper_percent': hopperPercent,
       'hopper_status': hopperStatus.value,
       'reservoir_status': reservoirStatus.value,
       'trough_status': troughStatus.value,
@@ -67,6 +71,7 @@ class DeviceState {
 
   DeviceState copyWith({
     int? feedWeightG,
+    double? hopperPercent,
     HopperStatus? hopperStatus,
     ReservoirStatus? reservoirStatus,
     TroughStatus? troughStatus,
@@ -75,6 +80,7 @@ class DeviceState {
   }) {
     return DeviceState(
       feedWeightG: feedWeightG ?? this.feedWeightG,
+      hopperPercent: hopperPercent ?? this.hopperPercent,
       hopperStatus: hopperStatus ?? this.hopperStatus,
       reservoirStatus: reservoirStatus ?? this.reservoirStatus,
       troughStatus: troughStatus ?? this.troughStatus,

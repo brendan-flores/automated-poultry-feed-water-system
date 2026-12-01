@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app/theme/app_theme.dart';
 import 'app/router/app_router.dart';
+import 'core/notifications/notification_service.dart';
 import 'core/supabase/supabase_client.dart';
 
 void main() async {
@@ -9,6 +10,7 @@ void main() async {
 
   // Initialize Supabase (returns false if keys not provided)
   final supabaseInitialized = await SupabaseClient.initialize();
+  await NotificationService.instance.initialize();
 
   runApp(
     ProviderScope(

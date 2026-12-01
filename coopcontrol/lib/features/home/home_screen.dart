@@ -1,16 +1,36 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
+import '../auth/auth_screen.dart';
+import '../../core/constants/app_constants.dart';
 import '../../core/supabase/supabase_client.dart';
+import '../../data/models/device_command.dart';
 import '../../data/models/device_state.dart';
 import '../../data/repositories/device_state_repository.dart';
 import '../../data/repositories/command_repository.dart';
 import '../../data/repositories/mock/mock_device_state_repository.dart';
 import '../../data/repositories/mock/mock_command_repository.dart';
+import '../../data/repositories/supabase/supabase_device_state_repository.dart';
+import '../../data/repositories/supabase/supabase_command_repository.dart';
 
 // Providers
 final deviceStateRepositoryProvider = Provider<DeviceStateRepository>((ref) {
-  return MockDeviceStateRepository();
+  final supabase = SupabaseClient.client;
+  final deviceId = SupabaseClient.deviceId;
+  if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
+    final repo = SupabaseDeviceStateRepository(
+      client: supabase.client,
+      deviceId: deviceId,
+    );
+    ref.onDispose(repo.dispose);
+    return repo;
+  }
+  final repo = MockDeviceStateRepository();
+  ref.onDispose(repo.dispose);
+  return repo;
 });
 
 final deviceStateProvider = StreamProvider<DeviceState>((ref) {
@@ -19,7 +39,19 @@ final deviceStateProvider = StreamProvider<DeviceState>((ref) {
 });
 
 final commandRepositoryProvider = Provider<CommandRepository>((ref) {
-  return MockCommandRepository();
+  final supabase = SupabaseClient.client;
+  final deviceId = SupabaseClient.deviceId;
+  if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
+    final repo = SupabaseCommandRepository(
+      client: supabase.client,
+      deviceId: deviceId,
+    );
+    ref.onDispose(repo.dispose);
+    return repo;
+  }
+  final repo = MockCommandRepository();
+  ref.onDispose(repo.dispose);
+  return repo;
 });
 
 class HomeScreen extends ConsumerWidget {
@@ -63,16 +95,77 @@ class HomeScreen extends ConsumerWidget {
           ),
         ),
         actions: [
-          Container(
-            margin: const EdgeInsets.all(8),
-            decoration: const BoxDecoration(
-              color: AppTheme.primary,
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.person,
-              color: AppTheme.onPrimary,
-              size: 18,
+          PopupMenuButton<String>(
+            tooltip: 'Account',
+            onSelected: (value) async {
+              if (value == 'logout') {
+                final supabase = SupabaseClient.client;
+                if (supabase != null) {
+                  await supabase.client.auth.signOut();
+                }
+                ref.read(currentUserProfileProvider.notifier).state = null;
+                if (context.mounted) {
+                  context.go(AppRouter.auth);
+                }
+              }
+            },
+            itemBuilder: (context) {
+              final profile = ref.read(currentUserProfileProvider);
+              final name = (profile?['full_name'] as String?)?.trim();
+              final email = (profile?['email'] as String?)?.trim();
+              return [
+                if (name != null && name.isNotEmpty)
+                  PopupMenuItem<String>(
+                    enabled: false,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          name,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.onSurface,
+                          ),
+                        ),
+                        if (email != null && email.isNotEmpty)
+                          Text(
+                            email,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                const PopupMenuItem<String>(
+                  value: 'logout',
+                  child: Row(
+                    children: [
+                      Icon(Icons.logout, size: 18, color: AppTheme.error),
+                      SizedBox(width: 8),
+                      Text(
+                        'Log Out',
+                        style: TextStyle(color: AppTheme.error),
+                      ),
+                    ],
+                  ),
+                ),
+              ];
+            },
+            child: Container(
+              margin: const EdgeInsets.all(8),
+              padding: const EdgeInsets.all(8),
+              decoration: const BoxDecoration(
+                color: AppTheme.primary,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.person,
+                color: AppTheme.onPrimary,
+                size: 18,
+              ),
             ),
           ),
         ],
@@ -88,7 +181,7 @@ class HomeScreen extends ConsumerWidget {
   }
 
   Widget _buildContent(BuildContext context, WidgetRef ref, DeviceState state) {
-    final isOnline = state.isOnline(const Duration(seconds: 90));
+    final isOnline = state.isOnline(AppConstants.offlineThreshold);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(AppTheme.spaceMd),
@@ -436,7 +529,7 @@ class HomeScreen extends ConsumerWidget {
                   borderRadius: BorderRadius.circular(AppTheme.radiusFull),
                 ),
                 child: Text(
-                  _formatHopperStatus(state.hopperStatus),
+                  _formatHopperStatus(state.hopperStatus, state.hopperPercent),
                   style: TextStyle(
                     fontSize: 10,
                     color: AppTheme.onPrimaryFixed,
@@ -462,7 +555,7 @@ class HomeScreen extends ConsumerWidget {
                   children: [
                     Container(
                       width: double.infinity,
-                      height: _getHopperFillHeight(state.hopperStatus),
+                      height: _getHopperFillHeight(state.hopperStatus, state.hopperPercent),
                       decoration: BoxDecoration(
                         color: AppTheme.primaryContainer,
                         borderRadius: BorderRadius.circular(AppTheme.radiusSm),
@@ -655,7 +748,6 @@ class HomeScreen extends ConsumerWidget {
   Widget _buildActionButtons(BuildContext context, WidgetRef ref, DeviceState state) {
     final canFeed = state.canFeed();
     final canRefill = state.canRefillWater();
-    final supabase = SupabaseClient.client;
 
     return Column(
       children: [
@@ -709,38 +801,68 @@ class HomeScreen extends ConsumerWidget {
         Row(
           children: [
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: supabase != null ? () => _sendCommand(context, ref, 'emergency_stop') : null,
+              child: OutlinedButton(
+                onPressed: () => _sendCommand(context, ref, CommandType.emergencyStop),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.error,
-                  minimumSize: const Size(0, 54),
+                  minimumSize: const Size(0, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
                 ),
-                icon: const Icon(Icons.power, size: 20),
-                label: const Text('Emergency Stop'),
+                child: const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.power, size: 18),
+                      SizedBox(width: 4),
+                      Text('Emergency Stop', softWrap: false),
+                    ],
+                  ),
+                ),
               ),
             ),
-            const SizedBox(width: AppTheme.spaceMd),
+            const SizedBox(width: AppTheme.spaceSm),
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: supabase != null ? () => _sendCommand(context, ref, 'reset_faults') : null,
+              child: OutlinedButton(
+                onPressed: () => _sendCommand(context, ref, CommandType.resetFaults),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.primary,
-                  minimumSize: const Size(0, 54),
+                  minimumSize: const Size(0, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
                 ),
-                icon: const Icon(Icons.refresh, size: 20),
-                label: const Text('Reset Faults'),
+                child: const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.refresh, size: 18),
+                      SizedBox(width: 4),
+                      Text('Reset Faults', softWrap: false),
+                    ],
+                  ),
+                ),
               ),
             ),
-            const SizedBox(width: AppTheme.spaceMd),
+            const SizedBox(width: AppTheme.spaceSm),
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: supabase != null ? () => _sendCommand(context, ref, 'tare_scale') : null,
+              child: OutlinedButton(
+                onPressed: () => _sendCommand(context, ref, CommandType.tareScale),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.secondary,
-                  minimumSize: const Size(0, 54),
+                  minimumSize: const Size(0, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
                 ),
-                icon: const Icon(Icons.scale, size: 20),
-                label: const Text('Tare Scale'),
+                child: const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.scale, size: 18),
+                      SizedBox(width: 4),
+                      Text('Tare Scale', softWrap: false),
+                    ],
+                  ),
+                ),
               ),
             ),
           ],
@@ -808,10 +930,10 @@ class HomeScreen extends ConsumerWidget {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => _FeedConfirmationSheet(
+      builder: (sheetContext) => _FeedConfirmationSheet(
         onConfirm: () {
-          Navigator.pop(context);
-          // TODO: Send feed command
+          Navigator.pop(sheetContext);
+          _sendCommand(context, ref, CommandType.feedNow);
         },
       ),
     );
@@ -822,46 +944,70 @@ class HomeScreen extends ConsumerWidget {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) => _WaterConfirmationSheet(
+      builder: (sheetContext) => _WaterConfirmationSheet(
         onConfirm: () {
-          Navigator.pop(context);
-          // TODO: Send water command
+          Navigator.pop(sheetContext);
+          _sendCommand(context, ref, CommandType.refillWater);
         },
       ),
     );
   }
 
-  /// Send a command to the ESP32 via the Supabase commands table
-  Future<void> _sendCommand(BuildContext context, WidgetRef ref, String type) async {
-    final supabase = SupabaseClient.client;
-    final deviceId = SupabaseClient.deviceId;
+  /// Submit a command via [CommandRepository] and wait for ESP32 acknowledgement.
+  Future<void> _sendCommand(
+    BuildContext context,
+    WidgetRef ref,
+    CommandType type,
+  ) async {
+    final repo = ref.read(commandRepositoryProvider);
+    final messenger = ScaffoldMessenger.of(context);
 
-    if (supabase == null || deviceId == null || deviceId.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Supabase not configured — cannot send command')),
-      );
-      return;
-    }
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(content: Text('Sending ${type.value} — awaiting ESP32 confirmation...')),
+    );
 
     try {
-      final response = await supabase
-          .from('commands')
-          .insert({
-            'device_id': deviceId,
-            'type': type,
-            'status': 'pending',
-          });
+      final sent = await repo.sendCommand(
+        DeviceCommand(
+          id: '',
+          type: type,
+          status: CommandStatus.pending,
+          createdAt: DateTime.now(),
+        ),
+      );
 
-      if (response.error != null) {
-        throw Exception(response.error!.message);
-      }
+      final updated = await repo.commandStream
+          .firstWhere(
+            (cmd) =>
+                cmd.id == sent.id &&
+                cmd.status != CommandStatus.pending,
+          )
+          .timeout(const Duration(seconds: 15));
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Command sent: $type')),
+      if (!context.mounted) return;
+      messenger.hideCurrentSnackBar();
+      final detail = (updated.reason != null && updated.reason!.isNotEmpty)
+          ? ' (${updated.reason})'
+          : '';
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('${type.value}: ${updated.status.value}$detail'),
+        ),
+      );
+    } on TimeoutException {
+      if (!context.mounted) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('${type.value} submitted — waiting for device response'),
+        ),
       );
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to send command: $e')),
+      if (!context.mounted) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(content: Text('Failed to send ${type.value}: $e')),
       );
     }
   }
@@ -877,20 +1023,24 @@ class HomeScreen extends ConsumerWidget {
     }
   }
 
-  String _formatHopperStatus(HopperStatus status) {
-    switch (status) {
-      case HopperStatus.full:
-        return 'Full (85%)';
-      case HopperStatus.low:
-        return 'Low (25%)';
-      case HopperStatus.empty:
-        return 'Empty (0%)';
-      case HopperStatus.error:
-        return 'Error';
+  String _formatHopperStatus(HopperStatus status, double? hopperPercent) {
+    final label = switch (status) {
+      HopperStatus.full => 'Full',
+      HopperStatus.low => 'Low',
+      HopperStatus.empty => 'Empty',
+      HopperStatus.error => 'Error',
+    };
+    if (hopperPercent == null || status == HopperStatus.error) {
+      return label;
     }
+    return '$label (${hopperPercent.clamp(0, 100).round()}%)';
   }
 
-  double _getHopperFillHeight(HopperStatus status) {
+  double _getHopperFillHeight(HopperStatus status, double? hopperPercent) {
+    if (status == HopperStatus.error) return 0;
+    if (hopperPercent != null) {
+      return hopperPercent.clamp(0, 100).toDouble();
+    }
     switch (status) {
       case HopperStatus.full:
         return 100;

@@ -1,18 +1,40 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/theme/app_theme.dart';
+import '../../core/notifications/notification_service.dart';
+import '../../core/supabase/supabase_client.dart';
 import '../../data/models/app_alert.dart';
 import '../../data/repositories/alert_repository.dart';
 import '../../data/repositories/mock/mock_alert_repository.dart';
+import '../../data/repositories/supabase/supabase_alert_repository.dart';
+import '../home/home_screen.dart';
+import '../schedule/schedule_screen.dart';
 
 // Providers
 final alertRepositoryProvider = Provider<AlertRepository>((ref) {
-  return MockAlertRepository();
+  final supabase = SupabaseClient.client;
+  final deviceId = SupabaseClient.deviceId;
+  if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
+    final repo = SupabaseAlertRepository(
+      client: supabase.client,
+      deviceId: deviceId,
+    );
+    ref.onDispose(repo.dispose);
+    return repo;
+  }
+  final repo = MockAlertRepository();
+  ref.onDispose(repo.dispose);
+  return repo;
 });
 
 final alertsProvider = StreamProvider<List<AppAlert>>((ref) {
   final repository = ref.watch(alertRepositoryProvider);
-  return repository.alertsStream;
+  return repository.alertsStream.map((alerts) {
+    for (final alert in alerts) {
+      NotificationService.instance.notifyAlert(alert);
+    }
+    return alerts;
+  });
 });
 
 final unreadCountProvider = StreamProvider<int>((ref) {
@@ -232,7 +254,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                               'Coop East #02',
                               style: TextStyle(
                                 fontSize: 12,
-                                color: AppTheme.onErrorContainer.withOpacity(0.7),
+                                color: AppTheme.onErrorContainer.withValues(alpha: 0.7),
                               ),
                             ),
                           ],
@@ -436,11 +458,11 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                             onPressed: () {
                               ref.read(alertRepositoryProvider).markAsRead(alert.id);
                             },
-                            child: const Text('Acknowledge'),
                             style: TextButton.styleFrom(
                               foregroundColor: AppTheme.onSurface,
                               padding: EdgeInsets.zero,
                             ),
+                            child: const Text('Acknowledge'),
                           ),
                         ),
                       ],
@@ -456,6 +478,35 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
   }
 
   Widget _buildEmptyState(BuildContext context) {
+    final deviceState = ref.watch(deviceStateProvider).valueOrNull;
+    final schedules = ref.watch(schedulesProvider).valueOrNull ?? [];
+
+    final feedSiloText = deviceState == null
+        ? '--'
+        : (deviceState.hopperPercent != null
+            ? '${deviceState.hopperPercent!.clamp(0, 100).round()}%'
+            : deviceState.hopperStatus.value.toUpperCase());
+
+    final waterTankText = deviceState == null
+        ? '--'
+        : deviceState.reservoirStatus.value.toUpperCase();
+
+    final enabledSchedules = schedules.where((s) => s.enabled).toList();
+    String nextFeedText = 'None';
+    if (enabledSchedules.isNotEmpty) {
+      final now = TimeOfDay.now();
+      final nowMinutes = now.hour * 60 + now.minute;
+      enabledSchedules.sort((a, b) =>
+          (a.time.hour * 60 + a.time.minute)
+              .compareTo(b.time.hour * 60 + b.time.minute));
+      final upcoming = enabledSchedules.firstWhere(
+        (s) => (s.time.hour * 60 + s.time.minute) >= nowMinutes,
+        orElse: () => enabledSchedules.first,
+      );
+      nextFeedText =
+          '${upcoming.time.hour.toString().padLeft(2, '0')}:${upcoming.time.minute.toString().padLeft(2, '0')}';
+    }
+
     return Container(
       padding: const EdgeInsets.all(AppTheme.spaceXl),
       decoration: BoxDecoration(
@@ -471,7 +522,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                 width: 112,
                 height: 112,
                 decoration: BoxDecoration(
-                  color: AppTheme.primaryFixed.withOpacity(0.3),
+                  color: AppTheme.primaryFixed.withValues(alpha: 0.3),
                   shape: BoxShape.circle,
                 ),
               ),
@@ -514,7 +565,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
               vertical: 4,
             ),
             decoration: BoxDecoration(
-              color: AppTheme.onPrimaryContainer.withOpacity(0.4),
+              color: AppTheme.onPrimaryContainer.withValues(alpha: 0.4),
               borderRadius: BorderRadius.circular(AppTheme.radiusFull),
             ),
             child: Row(
@@ -572,7 +623,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                 Column(
                   children: [
                     Text(
-                      '84%',
+                      feedSiloText,
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w400,
@@ -598,7 +649,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                 Column(
                   children: [
                     Text(
-                      '92%',
+                      waterTankText,
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w400,
@@ -624,7 +675,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                 Column(
                   children: [
                     Text(
-                      '06:00',
+                      nextFeedText,
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w400,
@@ -675,7 +726,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
   Color _getSeverityIconBg(AlertSeverity severity) {
     switch (severity) {
       case AlertSeverity.info:
-        return AppTheme.onPrimaryContainer.withOpacity(0.4);
+        return AppTheme.onPrimaryContainer.withValues(alpha: 0.4);
       case AlertSeverity.warning:
         return AppTheme.tertiaryFixed;
       case AlertSeverity.critical:

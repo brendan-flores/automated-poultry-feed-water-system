@@ -54,7 +54,10 @@ class DeviceCommand {
 
 enum CommandType {
   feedNow('feed_now'),
-  refillWater('refill_water');
+  refillWater('refill_water'),
+  emergencyStop('emergency_stop'),
+  resetFaults('reset_faults'),
+  tareScale('tare_scale');
 
   final String value;
   const CommandType(this.value);

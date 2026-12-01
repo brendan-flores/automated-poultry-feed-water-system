@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../features/auth/auth_screen.dart';
+import '../../features/auth/register_screen.dart';
 import '../../features/home/home_screen.dart';
 import '../../features/schedule/schedule_screen.dart';
 import '../../features/alerts/alerts_screen.dart';
@@ -12,10 +14,21 @@ class AppRouter {
   static const String schedule = '/schedule';
   static const String alerts = '/alerts';
   static const String auth = '/auth';
+  static const String register = '/register';
 
   static final GoRouter router = GoRouter(
-    initialLocation: home,
+    initialLocation: auth,
     routes: [
+      GoRoute(
+        path: auth,
+        name: 'auth',
+        builder: (context, state) => const AuthScreen(),
+      ),
+      GoRoute(
+        path: register,
+        name: 'register',
+        builder: (context, state) => const RegisterScreen(),
+      ),
       ShellRoute(
         builder: (context, state, child) {
           return _MainScaffold(child: child);
