@@ -14,9 +14,8 @@ constexpr uint8_t PIN_AUGER     = 14;  // HW-548 MOSFET -> SGM37 12V auger (Acti
 constexpr uint8_t PIN_TRIG      = 27;  // HC-SR04 Trigger
 constexpr uint8_t PIN_ECHO      = 26;  // HC-SR04 Echo via 1k/2k divider
 
-// Float switch pins (INPUT_PULLUP)
-constexpr uint8_t PIN_FLOAT_1   = 25;  // Water trough float switch        (INPUT_PULLUP)
-constexpr uint8_t PIN_FLOAT_2   = 19;  // Main reservoir dry-run float     (INPUT_PULLUP)
+// Float switch pin (INPUT_PULLUP) — single retained switch, main reservoir only
+constexpr uint8_t PIN_FLOAT_RESERVOIR = 25;  // Main reservoir float switch (WATER_AVAILABLE / RESERVOIR_EMPTY)
 
 // HX711 load cell pins
 constexpr uint8_t PIN_HX711_DT  = 16;  // HX711 Data (DT)

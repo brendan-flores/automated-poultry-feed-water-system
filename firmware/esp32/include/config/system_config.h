@@ -7,6 +7,7 @@
 
 // --- HX711 load cell ---
 constexpr float SCALE_CALIBRATION_FACTOR = 420.0f;  // raw counts per gram (PLACEHOLDER)
+constexpr bool  SCALE_CALIBRATED         = false;  // PLACEHOLDER factor in use — set true only after bench calibration
 constexpr float TARGET_BOWL_GRAMS        = 50.0f;   // feed a 50 g portion per dispense (PLACEHOLDER)
 constexpr uint8_t SCALE_TARE_SAMPLES     = 5;       // samples averaged when taring
 constexpr uint8_t SCALE_READ_SAMPLES     = 1;       // samples per bowl-weight poll (keep at 1)
@@ -17,15 +18,16 @@ constexpr float HOPPER_FULL_CM    = 5.0f;   // distance reading = full hopper  (
 constexpr float ULTRASONIC_TIMEOUT_CM = -1.0f;  // sentinel for a timed-out ping
 constexpr unsigned long PING_TIMEOUT_US = 30000UL;  // 30 ms pulseIn() timeout (~5 m max range)
 constexpr unsigned long HOPPER_SAMPLE_INTERVAL_MS = 2000UL;  // hopper measured every 2 s
+constexpr unsigned long HOPPER_WARN_REPEAT_MS     = 15000UL; // repeat interval for a persisting hopper warning
+constexpr unsigned long NET_FAIL_REPEAT_MS       = 30000UL; // repeat interval for identical Supabase HTTP failures
 constexpr unsigned long HOPPER_PING_GAP_MS        = 40UL;    // spacing between pings (avoid echo crosstalk)
 
 // --- Float switch polarity ---
-// Both floats use INPUT_PULLUP. With the switch open the pin reads HIGH; closed
-// to GND it reads LOW. Flip these if your floats are mounted/wired oppositely.
-constexpr uint8_t FLOAT_ACTIVE_STATE = LOW;                       // generic "switch actuated (closed to GND)" level
-constexpr uint8_t FLOAT_TROUGH_LOW_STATE    = FLOAT_ACTIVE_STATE; // PIN_FLOAT_1 == this => trough is LOW, needs water
-constexpr uint8_t FLOAT_RESERVOIR_DRY_STATE = FLOAT_ACTIVE_STATE; // PIN_FLOAT_2 == this => reservoir is DRY, pump must stop
-constexpr unsigned long FLOAT_DEBOUNCE_MS   = 1500UL;              // 1500 ms debounce on both floats
+// The retained reservoir float uses INPUT_PULLUP. With the switch open the pin
+// reads HIGH; closed to GND it reads LOW. Flip if the float is wired oppositely.
+constexpr uint8_t FLOAT_ACTIVE_STATE = LOW;                            // generic "switch actuated (closed to GND)" level
+constexpr uint8_t FLOAT_RESERVOIR_EMPTY_STATE = FLOAT_ACTIVE_STATE;    // PIN_FLOAT_RESERVOIR == this => RESERVOIR EMPTY
+constexpr unsigned long FLOAT_DEBOUNCE_MS   = 1500UL;                  // 1500 ms debounce on the reservoir float
 
 // --- Safety timeouts ---
 constexpr unsigned long PUMP_TIMEOUT_MS = 30000UL;  // 30 s max continuous pump run (dry-run protection)
@@ -33,6 +35,7 @@ constexpr unsigned long FEED_TIMEOUT_MS = 15000UL;  // 15 s max auger run (empty
 
 // --- User feedback cadence ---
 constexpr unsigned long STATUS_PRINT_INTERVAL_MS = 5000UL;   // calm terminal: status every 5 s
+constexpr unsigned long DIAGNOSTICS_PRINT_INTERVAL_MS = 10000UL;  // full sensor/actuator diagnostic block every 10 s (or on-demand via 'd')
 constexpr unsigned long LED_FAULT_TOGGLE_MS      = 250UL;   // 2 Hz blink on any fault
 constexpr unsigned long LED_BLINK_MS             = 150UL;   // boot confirmation blink
 
@@ -43,11 +46,50 @@ static constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 10000UL;
 static constexpr unsigned long SUPABASE_SYNC_INTERVAL_MS = 2500UL;
 
 // ============================================================================
+// PHASE 1: LOCAL HTTP SERVER & FREE RTOS CLOUD SYNC
+// ============================================================================
+
+// Local HTTP server (built-in WebServer; handlers must stay short/non-blocking)
+static constexpr uint16_t HTTP_SERVER_PORT = 80;
+
+// Telemetry snapshot cadence pushed from loop() to the cloud task (replaceable)
+static constexpr unsigned long TELEMETRY_SNAPSHOT_INTERVAL_MS = 100UL;
+
+// FreeRTOS queue depths (human-rate producers; loop drains every iteration)
+static constexpr uint32_t COMMAND_QUEUE_LENGTH   = 8;
+static constexpr uint32_t ESTOP_QUEUE_LENGTH     = 2;   // dedicated emergency-stop priority queue
+
+// Persistent command journal capacity (NVS; ~16 x ~107 B blob).
+// The last JOURNAL_ESTOP_RESERVED slots are reserved for emergency_stop
+// commands so ordinary-command saturation cannot consume estop storage.
+static constexpr uint8_t JOURNAL_MAX_ENTRIES        = 16;
+static constexpr uint8_t JOURNAL_ESTOP_RESERVED     = 4;
+static constexpr uint8_t JOURNAL_ORDINARY_SLOTS     = JOURNAL_MAX_ENTRIES - JOURNAL_ESTOP_RESERVED;
+
+// Sized >= JOURNAL_MAX_ENTRIES + sentinel + headroom so one reconciliation
+// batch (all unacked results + status sentinel) always fits an empty queue.
+static constexpr uint32_t RESULT_QUEUE_LENGTH    = JOURNAL_MAX_ENTRIES + 4;
+
+// Cloud sync task: pinned to core 0 (network/WiFi core) so TLS+HTTP work does
+// not compete with the sensor/state-machine loopTask on core 1. Priority matches
+// loopTask (1): the task blocks on HTTP/sockets and queues, so it cannot starve
+// the hardware loop. Stack sized for WiFiClientSecure + HTTPClient + ArduinoJson.
+static constexpr uint32_t CLOUD_TASK_STACK_BYTES  = 12288;
+static constexpr UBaseType_t CLOUD_TASK_PRIORITY  = 1;
+static constexpr BaseType_t  CLOUD_TASK_CORE      = 0;
+
+// How long the cloud task waits for the main loop to report a command result
+static constexpr uint32_t COMMAND_RESULT_TIMEOUT_MS = 3000;
+
+// ============================================================================
 // 3) TEST CONFIGURATION
 // ============================================================================
 
 // BARE BOARD CLOUD TEST: when 1, enables test mode with extra diagnostic prints
 // and initial test transactions in setup(). Does not suppress HTTP operations.
 #define BARE_BOARD_CLOUD_TEST 1
+
+// Firmware version string reported by /health and /telemetry
+#define FIRMWARE_VERSION "phase2-single-float-manual-pump"
 
 #endif // SYSTEM_CONFIG_H
