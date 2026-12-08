@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import 'app/theme/app_theme.dart';
 import 'app/router/app_router.dart';
 import 'core/notifications/notification_service.dart';
@@ -12,22 +13,13 @@ void main() async {
   final supabaseInitialized = await SupabaseClient.initialize();
   await NotificationService.instance.initialize();
 
-  runApp(
-    ProviderScope(
-      child: MyApp(
-        useSupabase: supabaseInitialized,
-      ),
-    ),
-  );
+  runApp(ProviderScope(child: MyApp(useSupabase: supabaseInitialized)));
 }
 
 class MyApp extends StatelessWidget {
   final bool useSupabase;
 
-  const MyApp({
-    super.key,
-    required this.useSupabase,
-  });
+  const MyApp({super.key, required this.useSupabase});
 
   @override
   Widget build(BuildContext context) {

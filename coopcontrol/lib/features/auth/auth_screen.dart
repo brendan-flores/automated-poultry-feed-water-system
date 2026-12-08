@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+
 import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
 import '../../core/supabase/supabase_client.dart';
 
 /// Holds the currently logged-in user's profile row from `public.users`.
-final currentUserProfileProvider =
-    StateProvider<Map<String, dynamic>?>((ref) => null);
+final currentUserProfileProvider = StateProvider<Map<String, dynamic>?>(
+  (ref) => null,
+);
 
 /// Sign-in screen using the CoopControl theme and Supabase Auth.
 class AuthScreen extends ConsumerStatefulWidget {
@@ -60,9 +62,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         if (!mounted) return;
         final name = (profile?['full_name'] as String?)?.trim();
         if (name != null && name.isNotEmpty) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Welcome back, $name')),
-          );
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('Welcome back, $name')));
         }
       }
 
@@ -70,9 +71,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       context.go(AppRouter.home);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Sign in failed: $e')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Sign in failed: $e')));
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -132,7 +132,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         labelText: 'Email',
                         prefixIcon: const Icon(Icons.email_outlined),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                       validator: (value) {
@@ -163,7 +165,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           ),
                         ),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                       validator: (value) {

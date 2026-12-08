@@ -1,18 +1,18 @@
 import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import '../../../core/constants/app_constants.dart';
 import '../../models/device_state.dart';
 import '../device_state_repository.dart';
 
 /// Supabase Realtime implementation of [DeviceStateRepository].
+/// Secondary/cloud telemetry source — coarser than the ESP32 local endpoint.
 class SupabaseDeviceStateRepository implements DeviceStateRepository {
   final SupabaseClient client;
   final String deviceId;
 
-  SupabaseDeviceStateRepository({
-    required this.client,
-    required this.deviceId,
-  });
+  SupabaseDeviceStateRepository({required this.client, required this.deviceId});
 
   @override
   Stream<DeviceState> get deviceStateStream {
@@ -23,18 +23,11 @@ class SupabaseDeviceStateRepository implements DeviceStateRepository {
         .order('updated_at', ascending: false)
         .limit(1)
         .map((rows) {
-          if (rows.isEmpty) {
-            return DeviceState(
-              feedWeightG: 0,
-              hopperStatus: HopperStatus.error,
-              reservoirStatus: ReservoirStatus.error,
-              troughStatus: TroughStatus.error,
-              systemState: SystemState.idle,
-              lastSeen: DateTime.fromMillisecondsSinceEpoch(0),
-            );
-          }
-          return DeviceState.fromJson(rows.first);
-        });
+          if (rows.isEmpty) return null;
+          return DeviceState.fromCloudJson(rows.first);
+        })
+        .where((state) => state != null)
+        .cast<DeviceState>();
   }
 
   @override
@@ -47,7 +40,7 @@ class SupabaseDeviceStateRepository implements DeviceStateRepository {
         .limit(1);
 
     if (rows.isEmpty) return null;
-    return DeviceState.fromJson(rows.first);
+    return DeviceState.fromCloudJson(rows.first);
   }
 
   @override

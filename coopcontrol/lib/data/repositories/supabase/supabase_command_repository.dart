@@ -1,5 +1,7 @@
 import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import '../../../core/constants/app_constants.dart';
 import '../../models/device_command.dart';
 import '../command_repository.dart';
@@ -9,10 +11,7 @@ class SupabaseCommandRepository implements CommandRepository {
   final SupabaseClient client;
   final String deviceId;
 
-  SupabaseCommandRepository({
-    required this.client,
-    required this.deviceId,
-  });
+  SupabaseCommandRepository({required this.client, required this.deviceId});
 
   @override
   Future<DeviceCommand> sendCommand(DeviceCommand command) async {

@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+
 import '../../data/models/app_alert.dart';
 
 /// Local notification service for surfacing critical/warning system alerts.
@@ -16,8 +17,9 @@ class NotificationService {
   Future<void> initialize() async {
     if (_initialized || kIsWeb) return;
 
-    const androidSettings =
-        AndroidInitializationSettings('@mipmap/ic_launcher');
+    const androidSettings = AndroidInitializationSettings(
+      '@mipmap/ic_launcher',
+    );
     const darwinSettings = DarwinInitializationSettings();
     const initSettings = InitializationSettings(
       android: androidSettings,

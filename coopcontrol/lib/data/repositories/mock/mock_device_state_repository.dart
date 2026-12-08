@@ -1,15 +1,16 @@
 import 'dart:async';
+
 import '../../models/device_state.dart';
 import '../device_state_repository.dart';
 
-/// Mock implementation of DeviceStateRepository
-/// Returns simulated realistic data for UI testing
+/// Mock implementation of DeviceStateRepository.
+/// Returns simulated data for UI testing — shaped like a local ESP32
+/// telemetry snapshot so the dashboard exercises the full field set.
 class MockDeviceStateRepository implements DeviceStateRepository {
   final _controller = StreamController<DeviceState>.broadcast();
   Timer? _timer;
 
   MockDeviceStateRepository() {
-    // Use Future.microtask to ensure data is emitted after constructor
     Future.microtask(() {
       _startSimulation();
       _controller.add(_generateMockState());
@@ -17,26 +18,51 @@ class MockDeviceStateRepository implements DeviceStateRepository {
   }
 
   void _startSimulation() {
-    // Simulate periodic updates
     _timer = Timer.periodic(const Duration(seconds: 10), (_) {
       _updateState();
     });
   }
 
   void _updateState() {
-    final currentState = _generateMockState();
-    _controller.add(currentState);
+    _controller.add(_generateMockState());
   }
 
   DeviceState _generateMockState() {
-    // Generate realistic mock data based on the design
     return DeviceState(
-      feedWeightG: 250,
-      hopperStatus: HopperStatus.full,
-      reservoirStatus: ReservoirStatus.ok,
-      troughStatus: TroughStatus.ok,
-      systemState: SystemState.idle,
-      lastSeen: DateTime.now(),
+      source: TelemetrySource.local,
+      updatedAt: DateTime.now(),
+      deviceId: 'mock-device',
+      firmware: 'mock',
+      wifiConnected: true,
+      wifiRssi: -55,
+      wifiIp: '192.168.1.99',
+      esp32Host: '192.168.1.99',
+      scaleReady: true,
+      scaleRawCounts: 884512,
+      scaleWeightG: 250,
+      scaleCalibrated: false,
+      scaleValid: true,
+      scaleFresh: true,
+      scaleSampleAgeMs: 40,
+      hopperDistanceCm: 42.5,
+      hopperPercent: 68,
+      hopperValidPings: 3,
+      hopperValid: true,
+      hopperFresh: true,
+      hopperCycleAgeMs: 900,
+      reservoirPin: 25,
+      reservoirRaw: 1,
+      reservoirDebounced: 1,
+      reservoirState: ReservoirState.waterAvailable,
+      pumpOutput: false,
+      pumpFirmwareState: 'IDLE',
+      pumpLockout: false,
+      pumpFault: false,
+      augerOutput: false,
+      augerFirmwareState: 'FEED_IDLE',
+      augerFault: false,
+      estop: false,
+      faults: const [],
     );
   }
 

@@ -146,18 +146,12 @@ class AppTheme {
           fontSize: 14,
           fontWeight: FontWeight.w500,
         ),
-        bodyLarge: GoogleFonts.inter(
-          fontSize: 16,
-          fontWeight: FontWeight.w400,
-        ),
+        bodyLarge: GoogleFonts.inter(fontSize: 16, fontWeight: FontWeight.w400),
         bodyMedium: GoogleFonts.inter(
           fontSize: 14,
           fontWeight: FontWeight.w400,
         ),
-        bodySmall: GoogleFonts.inter(
-          fontSize: 12,
-          fontWeight: FontWeight.w400,
-        ),
+        bodySmall: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w400),
         labelLarge: GoogleFonts.inter(
           fontSize: 14,
           fontWeight: FontWeight.w500,
@@ -197,10 +191,7 @@ class AppTheme {
           ),
         ),
       ),
-      iconTheme: IconThemeData(
-        size: 24,
-        color: onSurface,
-      ),
+      iconTheme: IconThemeData(size: 24, color: onSurface),
     );
   }
 }

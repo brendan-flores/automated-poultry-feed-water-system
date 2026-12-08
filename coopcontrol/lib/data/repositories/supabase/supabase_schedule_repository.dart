@@ -1,5 +1,7 @@
 import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import '../../../core/constants/app_constants.dart';
 import '../../models/schedule.dart';
 import '../schedule_repository.dart';
@@ -9,10 +11,7 @@ class SupabaseScheduleRepository implements ScheduleRepository {
   final SupabaseClient client;
   final String deviceId;
 
-  SupabaseScheduleRepository({
-    required this.client,
-    required this.deviceId,
-  });
+  SupabaseScheduleRepository({required this.client, required this.deviceId});
 
   String _formatTime(Schedule schedule) {
     final h = schedule.time.hour.toString().padLeft(2, '0');

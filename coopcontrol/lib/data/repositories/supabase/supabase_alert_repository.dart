@@ -1,5 +1,7 @@
 import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import '../../../core/constants/app_constants.dart';
 import '../../models/app_alert.dart';
 import '../alert_repository.dart';
@@ -9,10 +11,7 @@ class SupabaseAlertRepository implements AlertRepository {
   final SupabaseClient client;
   final String deviceId;
 
-  SupabaseAlertRepository({
-    required this.client,
-    required this.deviceId,
-  });
+  SupabaseAlertRepository({required this.client, required this.deviceId});
 
   @override
   Stream<List<AppAlert>> get alertsStream {

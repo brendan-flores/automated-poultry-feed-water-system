@@ -30,6 +30,9 @@ dependencies:
 
   # Internationalization
   intl: ^0.20.1
+  http: ^1.6.0
+  shared_preferences: ^2.5.6
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:

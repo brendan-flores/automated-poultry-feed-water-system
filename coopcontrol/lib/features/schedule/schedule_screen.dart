@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../app/theme/app_theme.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/supabase/supabase_client.dart';
@@ -53,10 +54,7 @@ class ScheduleScreen extends ConsumerWidget {
             ),
             Text(
               'Schedule',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w400,
-              ),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w400),
             ),
           ],
         ),
@@ -66,10 +64,7 @@ class ScheduleScreen extends ConsumerWidget {
             color: AppTheme.primaryContainer,
             borderRadius: BorderRadius.circular(AppTheme.radiusMd),
           ),
-          child: const Icon(
-            Icons.eco,
-            color: AppTheme.onPrimary,
-          ),
+          child: const Icon(Icons.eco, color: AppTheme.onPrimary),
         ),
         actions: [
           Container(
@@ -89,9 +84,7 @@ class ScheduleScreen extends ConsumerWidget {
       body: schedulesAsync.when(
         data: (schedules) => _buildContent(context, ref, schedules),
         loading: () => const Center(child: CircularProgressIndicator()),
-        error: (error, stack) => Center(
-          child: Text('Error: $error'),
-        ),
+        error: (error, stack) => Center(child: Text('Error: $error')),
       ),
       floatingActionButton: FloatingActionButton(
         onPressed: () => _showAddModal(context, ref),
@@ -103,7 +96,11 @@ class ScheduleScreen extends ConsumerWidget {
     );
   }
 
-  Widget _buildContent(BuildContext context, WidgetRef ref, List<Schedule> schedules) {
+  Widget _buildContent(
+    BuildContext context,
+    WidgetRef ref,
+    List<Schedule> schedules,
+  ) {
     final totalWeight = schedules
         .where((s) => s.enabled)
         .fold<int>(0, (sum, s) => sum + s.targetWeightG);
@@ -227,7 +224,9 @@ class ScheduleScreen extends ConsumerWidget {
           const SizedBox(height: AppTheme.spaceLg),
 
           // Schedule cards
-          ...schedules.map((schedule) => _buildScheduleCard(context, ref, schedule)),
+          ...schedules.map(
+            (schedule) => _buildScheduleCard(context, ref, schedule),
+          ),
 
           const SizedBox(height: 100), // Space for FAB
         ],
@@ -235,7 +234,11 @@ class ScheduleScreen extends ConsumerWidget {
     );
   }
 
-  Widget _buildScheduleCard(BuildContext context, WidgetRef ref, Schedule schedule) {
+  Widget _buildScheduleCard(
+    BuildContext context,
+    WidgetRef ref,
+    Schedule schedule,
+  ) {
     return GestureDetector(
       onTap: () => _showEditModal(context, ref, schedule),
       child: Container(
@@ -421,7 +424,9 @@ class ScheduleScreen extends ConsumerWidget {
         },
         onDelete: () async {
           try {
-            await ref.read(scheduleRepositoryProvider).deleteSchedule(schedule.id);
+            await ref
+                .read(scheduleRepositoryProvider)
+                .deleteSchedule(schedule.id);
             if (sheetContext.mounted) Navigator.pop(sheetContext);
           } catch (e) {
             if (context.mounted) {
@@ -505,314 +510,334 @@ class _ScheduleEditSheetState extends State<_ScheduleEditSheet> {
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 48,
-            height: 6,
-            margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-            ),
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _getTimeLabel(_time.hour),
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: 1.0,
-                      color: AppTheme.onSurfaceVariant,
-                    ),
-                    ),
-                  Text(
-                    'Edit Feeding Time',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w400,
-                      color: AppTheme.onSurface,
-                    ),
-                  ),
-                ],
-              ),
-              IconButton(
-                icon: const Icon(Icons.close),
-                onPressed: () => Navigator.pop(context),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppTheme.spaceLg),
-
-          // Time picker
-          Container(
-            padding: const EdgeInsets.all(AppTheme.spaceMd),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-            ),
-            child: Column(
               children: [
-                Text(
-                  'Scheduled Dispense',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w500,
-                    letterSpacing: 1.0,
-                    color: AppTheme.onSurfaceVariant,
+                Container(
+                  width: 48,
+                  height: 6,
+                  margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusFull),
                   ),
                 ),
-                const SizedBox(height: 4),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Icon(
-                      Icons.schedule,
-                      color: AppTheme.primary,
-                      size: 28,
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _getTimeLabel(_time.hour),
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w500,
+                            letterSpacing: 1.0,
+                            color: AppTheme.onSurfaceVariant,
+                          ),
+                        ),
+                        Text(
+                          'Edit Feeding Time',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w400,
+                            color: AppTheme.onSurface,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: AppTheme.spaceSm),
-                    Text(
-                      '${_time.hour % 12 == 0 ? 12 : _time.hour % 12}:${_time.minute.toString().padLeft(2, '0')} ${_time.hour >= 12 ? 'PM' : 'AM'}',
-                      style: TextStyle(
-                        fontSize: 32,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.onSurface,
-                      ),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.pop(context),
                     ),
                   ],
                 ),
-                const SizedBox(height: AppTheme.spaceSm),
-                SizedBox(
-                  height: 150,
-                  child: CupertinoDatePicker(
-                    mode: CupertinoDatePickerMode.time,
-                    use24hFormat: false,
-                    initialDateTime: DateTime(2026, 1, 1, _time.hour, _time.minute),
-                    onDateTimeChanged: (dateTime) {
-                      setState(() {
-                        _time = TimeOfDay(
-                          hour: dateTime.hour,
-                          minute: dateTime.minute,
-                        );
-                      });
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: AppTheme.spaceLg),
+                const SizedBox(height: AppTheme.spaceLg),
 
-          // Weight stepper
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Dispense Quantity',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                      color: AppTheme.onSurface,
-                    ),
+                // Time picker
+                Container(
+                  padding: const EdgeInsets.all(AppTheme.spaceMd),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusLg),
                   ),
-                  Text(
-                    'Hopper Calibrated',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: 1.0,
-                      color: AppTheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: AppTheme.spaceSm),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 56,
-                      height: 56,
-                      decoration: BoxDecoration(
-                        color: AppTheme.surfaceContainerLowest,
-                        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                  child: Column(
+                    children: [
+                      Text(
+                        'Scheduled Dispense',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 1.0,
+                          color: AppTheme.onSurfaceVariant,
+                        ),
                       ),
-                      child: IconButton(
-                        icon: const Icon(Icons.remove, size: 28),
-                        onPressed: () {
-                          setState(() {
-                            _weight = (_weight - 25).clamp(50, 1000);
-                          });
-                        },
-                      ),
-                    ),
-                    Expanded(
-                      child: Column(
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
+                          const Icon(
+                            Icons.schedule,
+                            color: AppTheme.primary,
+                            size: 28,
+                          ),
+                          const SizedBox(width: AppTheme.spaceSm),
                           Text(
-                            '$_weight',
+                            '${_time.hour % 12 == 0 ? 12 : _time.hour % 12}:${_time.minute.toString().padLeft(2, '0')} ${_time.hour >= 12 ? 'PM' : 'AM'}',
                             style: TextStyle(
                               fontSize: 32,
                               fontWeight: FontWeight.w600,
                               color: AppTheme.onSurface,
                             ),
                           ),
-                          Text(
-                            'GRAMS',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 1.0,
-                              color: AppTheme.onSurfaceVariant,
+                        ],
+                      ),
+                      const SizedBox(height: AppTheme.spaceSm),
+                      SizedBox(
+                        height: 150,
+                        child: CupertinoDatePicker(
+                          mode: CupertinoDatePickerMode.time,
+                          use24hFormat: false,
+                          initialDateTime: DateTime(
+                            2026,
+                            1,
+                            1,
+                            _time.hour,
+                            _time.minute,
+                          ),
+                          onDateTimeChanged: (dateTime) {
+                            setState(() {
+                              _time = TimeOfDay(
+                                hour: dateTime.hour,
+                                minute: dateTime.minute,
+                              );
+                            });
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AppTheme.spaceLg),
+
+                // Weight stepper
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'Dispense Quantity',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: AppTheme.onSurface,
+                          ),
+                        ),
+                        Text(
+                          'Hopper Calibrated',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w500,
+                            letterSpacing: 1.0,
+                            color: AppTheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: AppTheme.spaceSm),
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: AppTheme.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 56,
+                            height: 56,
+                            decoration: BoxDecoration(
+                              color: AppTheme.surfaceContainerLowest,
+                              borderRadius: BorderRadius.circular(
+                                AppTheme.radiusMd,
+                              ),
+                            ),
+                            child: IconButton(
+                              icon: const Icon(Icons.remove, size: 28),
+                              onPressed: () {
+                                setState(() {
+                                  _weight = (_weight - 25).clamp(50, 1000);
+                                });
+                              },
+                            ),
+                          ),
+                          Expanded(
+                            child: Column(
+                              children: [
+                                Text(
+                                  '$_weight',
+                                  style: TextStyle(
+                                    fontSize: 32,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppTheme.onSurface,
+                                  ),
+                                ),
+                                Text(
+                                  'GRAMS',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: 1.0,
+                                    color: AppTheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Container(
+                            width: 56,
+                            height: 56,
+                            decoration: BoxDecoration(
+                              color: AppTheme.surfaceContainerLowest,
+                              borderRadius: BorderRadius.circular(
+                                AppTheme.radiusMd,
+                              ),
+                            ),
+                            child: IconButton(
+                              icon: const Icon(Icons.add, size: 28),
+                              onPressed: () {
+                                setState(() {
+                                  _weight = (_weight + 25).clamp(50, 1000);
+                                });
+                              },
                             ),
                           ),
                         ],
                       ),
                     ),
-                    Container(
-                      width: 56,
-                      height: 56,
-                      decoration: BoxDecoration(
-                        color: AppTheme.surfaceContainerLowest,
-                        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                      ),
-                      child: IconButton(
-                        icon: const Icon(Icons.add, size: 28),
-                        onPressed: () {
-                          setState(() {
-                            _weight = (_weight + 25).clamp(50, 1000);
-                          });
-                        },
-                      ),
-                    ),
                   ],
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppTheme.spaceLg),
+                const SizedBox(height: AppTheme.spaceLg),
 
-          // Preset chips
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Portion Presets',
-                style: TextStyle(
-                  fontSize: 10,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 1.0,
-                  color: AppTheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: AppTheme.spaceSm),
-              Row(
-                children: [150, 250, 300, 400].map((preset) {
-                  final isSelected = _weight == preset;
-                  return Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: AppTheme.spaceSm),
-                      child: GestureDetector(
-                        onTap: () {
-                          setState(() {
-                            _weight = preset;
-                          });
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? AppTheme.primaryFixed
-                                : AppTheme.surfaceContainerLow,
-                            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                          ),
-                          child: Text(
-                            '${preset}g',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-                              color: isSelected
-                                  ? AppTheme.onPrimaryFixed
-                                  : AppTheme.onSurface,
+                // Preset chips
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Portion Presets',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 1.0,
+                        color: AppTheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: AppTheme.spaceSm),
+                    Row(
+                      children: [150, 250, 300, 400].map((preset) {
+                        final isSelected = _weight == preset;
+                        return Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.only(
+                              right: AppTheme.spaceSm,
+                            ),
+                            child: GestureDetector(
+                              onTap: () {
+                                setState(() {
+                                  _weight = preset;
+                                });
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? AppTheme.primaryFixed
+                                      : AppTheme.surfaceContainerLow,
+                                  borderRadius: BorderRadius.circular(
+                                    AppTheme.radiusMd,
+                                  ),
+                                ),
+                                child: Text(
+                                  '${preset}g',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: isSelected
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    color: isSelected
+                                        ? AppTheme.onPrimaryFixed
+                                        : AppTheme.onSurface,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
+                        );
+                      }).toList(),
                     ),
-                  );
-                }).toList(),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppTheme.spaceXl),
-
-          // Action buttons
-          SizedBox(
-            width: double.infinity,
-            height: 56,
-            child: ElevatedButton(
-              onPressed: () {
-                widget.onSave(widget.schedule.copyWith(
-                  time: _time,
-                  targetWeightG: _weight,
-                ));
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primaryContainer,
-                foregroundColor: AppTheme.onPrimary,
-              ),
-              child: const Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.check, size: 20),
-                  SizedBox(width: 8),
-                  Text('Save Changes'),
-                ],
-              ),
-            ),
-          ),
-          if (widget.onDelete != null) ...[
-            const SizedBox(height: AppTheme.spaceSm),
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: ElevatedButton(
-                onPressed: widget.onDelete,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.errorContainer,
-                  foregroundColor: AppTheme.onErrorContainer,
-                ),
-                child: const Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.delete, size: 20),
-                    SizedBox(width: 8),
-                    Text('Delete Schedule'),
                   ],
                 ),
-              ),
+                const SizedBox(height: AppTheme.spaceXl),
+
+                // Action buttons
+                SizedBox(
+                  width: double.infinity,
+                  height: 56,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      widget.onSave(
+                        widget.schedule.copyWith(
+                          time: _time,
+                          targetWeightG: _weight,
+                        ),
+                      );
+                    },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primaryContainer,
+                      foregroundColor: AppTheme.onPrimary,
+                    ),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.check, size: 20),
+                        SizedBox(width: 8),
+                        Text('Save Changes'),
+                      ],
+                    ),
+                  ),
+                ),
+                if (widget.onDelete != null) ...[
+                  const SizedBox(height: AppTheme.spaceSm),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 48,
+                    child: ElevatedButton(
+                      onPressed: widget.onDelete,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.errorContainer,
+                        foregroundColor: AppTheme.onErrorContainer,
+                      ),
+                      child: const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.delete, size: 20),
+                          SizedBox(width: 8),
+                          Text('Delete Schedule'),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
-          ],
-            ],
           ),
         ),
       ),
-    ),
-  );
+    );
   }
 
   String _getTimeLabel(int hour) {

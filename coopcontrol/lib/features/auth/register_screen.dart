@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+
 import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
 import '../../core/supabase/supabase_client.dart';
@@ -52,10 +53,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
       final response = await supabase.client.auth.signUp(
         email: email,
         password: _passwordController.text,
-        data: {
-          'full_name': fullName,
-          'phone': phone,
-        },
+        data: {'full_name': fullName, 'phone': phone},
       );
 
       final user = response.user;
@@ -74,16 +72,17 @@ class _RegisterScreenState extends State<RegisterScreen> {
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Account created! Please check your email to verify, then sign in.'),
+            content: Text(
+              'Account created! Please check your email to verify, then sign in.',
+            ),
           ),
         );
         context.pop();
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Registration failed: $e')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Registration failed: $e')));
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -113,7 +112,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         height: 64,
                         decoration: BoxDecoration(
                           color: AppTheme.primaryContainer,
-                          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusLg,
+                          ),
                         ),
                         child: const Icon(
                           Icons.eco,
@@ -150,7 +151,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         labelText: 'Full Name',
                         prefixIcon: const Icon(Icons.person_outline),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                       validator: (value) {
@@ -169,7 +172,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         labelText: 'Email',
                         prefixIcon: const Icon(Icons.email_outlined),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                       validator: (value) {
@@ -189,7 +194,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         labelText: 'Phone Number',
                         prefixIcon: const Icon(Icons.phone_outlined),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                     ),
@@ -212,7 +219,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           ),
                         ),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                       validator: (value) {
@@ -242,7 +251,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           ),
                         ),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.radiusMd,
+                          ),
                         ),
                       ),
                       validator: (value) {

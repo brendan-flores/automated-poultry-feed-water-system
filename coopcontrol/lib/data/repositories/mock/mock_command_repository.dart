@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import '../../models/device_command.dart';
 import '../command_repository.dart';
 
@@ -10,16 +11,12 @@ class MockCommandRepository implements CommandRepository {
   @override
   Future<DeviceCommand> sendCommand(DeviceCommand command) async {
     // Simulate command acceptance
-    final updated = command.copyWith(
-      status: CommandStatus.accepted,
-    );
+    final updated = command.copyWith(status: CommandStatus.accepted);
     _controller.add(updated);
 
     // Simulate completion after delay
     await Future.delayed(const Duration(seconds: 3));
-    final completed = updated.copyWith(
-      status: CommandStatus.done,
-    );
+    final completed = updated.copyWith(status: CommandStatus.done);
     _controller.add(completed);
 
     return completed;

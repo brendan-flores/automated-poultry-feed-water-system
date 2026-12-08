@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+
 import '../../features/auth/auth_screen.dart';
 import '../../features/auth/register_screen.dart';
 import '../../features/home/home_screen.dart';
@@ -77,10 +78,7 @@ class _MainScaffold extends ConsumerWidget {
             icon: Icon(Icons.schedule),
             label: 'Schedule',
           ),
-          NavigationDestination(
-            icon: _AlertsIcon(),
-            label: 'Alerts',
-          ),
+          NavigationDestination(icon: _AlertsIcon(), label: 'Alerts'),
         ],
         selectedIndex: _getSelectedIndex(location),
         onDestinationSelected: (index) {

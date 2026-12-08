@@ -1,42 +1,20 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+
 import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
-import '../auth/auth_screen.dart';
-import '../../core/constants/app_constants.dart';
+import '../../core/networking/esp32_settings.dart';
 import '../../core/supabase/supabase_client.dart';
 import '../../data/models/device_command.dart';
 import '../../data/models/device_state.dart';
-import '../../data/repositories/device_state_repository.dart';
 import '../../data/repositories/command_repository.dart';
-import '../../data/repositories/mock/mock_device_state_repository.dart';
 import '../../data/repositories/mock/mock_command_repository.dart';
-import '../../data/repositories/supabase/supabase_device_state_repository.dart';
 import '../../data/repositories/supabase/supabase_command_repository.dart';
-
-// Providers
-final deviceStateRepositoryProvider = Provider<DeviceStateRepository>((ref) {
-  final supabase = SupabaseClient.client;
-  final deviceId = SupabaseClient.deviceId;
-  if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
-    final repo = SupabaseDeviceStateRepository(
-      client: supabase.client,
-      deviceId: deviceId,
-    );
-    ref.onDispose(repo.dispose);
-    return repo;
-  }
-  final repo = MockDeviceStateRepository();
-  ref.onDispose(repo.dispose);
-  return repo;
-});
-
-final deviceStateProvider = StreamProvider<DeviceState>((ref) {
-  final repository = ref.watch(deviceStateRepositoryProvider);
-  return repository.deviceStateStream;
-});
+import 'dashboard_controller.dart';
+import '../auth/auth_screen.dart';
 
 final commandRepositoryProvider = Provider<CommandRepository>((ref) {
   final supabase = SupabaseClient.client;
@@ -54,12 +32,52 @@ final commandRepositoryProvider = Provider<CommandRepository>((ref) {
   return repo;
 });
 
-class HomeScreen extends ConsumerWidget {
+class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final deviceStateAsync = ref.watch(deviceStateProvider);
+  ConsumerState<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends ConsumerState<HomeScreen>
+    with WidgetsBindingObserver {
+  bool _appActive = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // Start local polling once settings have loaded.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncPolling();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    // LocalTelemetryController dispose() will stop the repo automatically.
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    _appActive = state == AppLifecycleState.resumed;
+    _syncPolling();
+  }
+
+  /// Poll only while the dashboard is visible AND the app is foregrounded.
+  void _syncPolling() {
+    ref.read(localTelemetryProvider.notifier).setActive(_appActive && mounted);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Watch settings so polling (re)starts once the persisted IP loads.
+    ref.watch(esp32SettingsProvider);
+    final state = ref.watch(dashboardStateProvider);
+    final localCtrl = ref.watch(localTelemetryProvider.notifier);
 
     return Scaffold(
       appBar: AppBar(
@@ -76,10 +94,7 @@ class HomeScreen extends ConsumerWidget {
             ),
             Text(
               'Home',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w400,
-              ),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w400),
             ),
           ],
         ),
@@ -89,12 +104,14 @@ class HomeScreen extends ConsumerWidget {
             color: AppTheme.primaryContainer,
             borderRadius: BorderRadius.circular(AppTheme.radiusMd),
           ),
-          child: const Icon(
-            Icons.eco,
-            color: AppTheme.onPrimary,
-          ),
+          child: const Icon(Icons.eco, color: AppTheme.onPrimary),
         ),
         actions: [
+          IconButton(
+            tooltip: 'ESP32 Connection',
+            icon: const Icon(Icons.settings_ethernet),
+            onPressed: () => _showEsp32Settings(context),
+          ),
           PopupMenuButton<String>(
             tooltip: 'Account',
             onSelected: (value) async {
@@ -145,10 +162,7 @@ class HomeScreen extends ConsumerWidget {
                     children: [
                       Icon(Icons.logout, size: 18, color: AppTheme.error),
                       SizedBox(width: 8),
-                      Text(
-                        'Log Out',
-                        style: TextStyle(color: AppTheme.error),
-                      ),
+                      Text('Log Out', style: TextStyle(color: AppTheme.error)),
                     ],
                   ),
                 ),
@@ -170,258 +184,94 @@ class HomeScreen extends ConsumerWidget {
           ),
         ],
       ),
-      body: deviceStateAsync.when(
-        data: (state) => _buildContent(context, ref, state),
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (error, stack) => Center(
-          child: Text('Error: $error'),
-        ),
-      ),
+      body: _buildContent(context, ref, state, localCtrl),
     );
   }
 
-  Widget _buildContent(BuildContext context, WidgetRef ref, DeviceState state) {
-    final isOnline = state.isOnline(AppConstants.offlineThreshold);
+  Widget _buildContent(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceState state,
+    LocalTelemetryController localCtrl,
+  ) {
+    final now = DateTime.now();
+    final age = now.difference(state.updatedAt);
+    final isLiveLocal =
+        state.source == TelemetrySource.local && age < kLocalLiveWindow;
+    final isStale = state.source == TelemetrySource.local && !isLiveLocal;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(AppTheme.spaceMd),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Connection pill
-          _buildConnectionPill(context, isOnline, state.lastSeen),
-
-          const SizedBox(height: AppTheme.spaceSm),
-
-          // Sensor error banner
-          if (state.hasSensorError())
-            _buildSensorErrorBanner(context),
+          // A. ESP32 connection
+          _buildConnectionCard(
+            context,
+            ref,
+            state,
+            isLiveLocal,
+            isStale,
+            age,
+            localCtrl,
+          ),
 
           const SizedBox(height: AppTheme.spaceMd),
 
-          // Main telemetry cards
-          _buildSystemStatusCard(context, state),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildFeedAndHopperCards(context, state),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildWaterCards(context, state),
+          // Safety banner (interlocks / faults)
+          if (state.hasSafetyInterlocks || state.faults.isNotEmpty)
+            _buildSafetyBanner(context, state),
+
+          // B. Feed bowl (HX711)
+          _buildScaleCard(context, state),
           const SizedBox(height: AppTheme.spaceMd),
 
-          // Action buttons
+          // C. Feed hopper (HC-SR04)
+          _buildHopperCard(context, state),
+          const SizedBox(height: AppTheme.spaceMd),
+
+          // D + E + F. Water reservoir, pump, auger
+          _buildReservoirCard(context, state),
+          const SizedBox(height: AppTheme.spaceMd),
+          _buildPumpCard(context, state),
+          const SizedBox(height: AppTheme.spaceMd),
+          _buildAugerCard(context, state),
+          const SizedBox(height: AppTheme.spaceMd),
+
+          // Action buttons (Feed Now / Emergency Stop / Reset / Tare)
           _buildActionButtons(context, ref, state),
         ],
       ),
     );
   }
 
-  Widget _buildConnectionPill(BuildContext context, bool isOnline, DateTime lastSeen) {
-    final timeAgo = DateTime.now().difference(lastSeen);
-    final timeText = timeAgo.inMinutes > 0
-        ? '${timeAgo.inMinutes}m ago'
-        : '${timeAgo.inSeconds}s ago';
+  // ------------------------------------------------------------------
+  // A. Connection card
+  // ------------------------------------------------------------------
 
-    return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppTheme.spaceMd,
-        vertical: AppTheme.spaceSm,
-      ),
-      decoration: BoxDecoration(
-        color: isOnline ? AppTheme.primaryFixed : AppTheme.surfaceVariant,
-        borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(
-              color: isOnline ? AppTheme.primary : AppTheme.outline,
-              shape: BoxShape.circle,
-            ),
-          ),
-          const SizedBox(width: AppTheme.spaceSm),
-          Text(
-            isOnline ? 'Online • $timeText' : 'Offline • $timeText',
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              letterSpacing: 1.0,
-              color: isOnline ? AppTheme.onPrimaryFixed : AppTheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget _buildConnectionCard(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceState state,
+    bool isLiveLocal,
+    bool isStale,
+    Duration age,
+    LocalTelemetryController localCtrl,
+  ) {
+    final settings = ref.watch(esp32SettingsProvider);
+    final sourceLabel = switch (state.source) {
+      TelemetrySource.local when isLiveLocal => 'LOCAL LIVE',
+      TelemetrySource.local => 'LOCAL (STALE)',
+      TelemetrySource.cloud => 'CLOUD',
+      TelemetrySource.none => 'OFFLINE',
+    };
+    final sourceColor = switch (state.source) {
+      TelemetrySource.local when isLiveLocal => AppTheme.primary,
+      TelemetrySource.local => AppTheme.secondary,
+      TelemetrySource.cloud => AppTheme.secondary,
+      TelemetrySource.none => AppTheme.outline,
+    };
 
-  Widget _buildSensorErrorBanner(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(AppTheme.spaceMd),
-      decoration: BoxDecoration(
-        color: AppTheme.errorContainer,
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: AppTheme.error,
-              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-            ),
-            child: const Icon(
-              Icons.warning,
-              color: AppTheme.onError,
-              size: 20,
-            ),
-          ),
-          const SizedBox(width: AppTheme.spaceSm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      'Sensor Warning',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.onErrorContainer,
-                      ),
-                    ),
-                    const SizedBox(width: AppTheme.spaceSm),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppTheme.spaceSm,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppTheme.error,
-                        borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                      ),
-                      child: Text(
-                        'Paused',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 1.0,
-                          color: AppTheme.onError,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'Sensor error – feeding paused',
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: AppTheme.onErrorContainer,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.close),
-            color: AppTheme.onErrorContainer,
-            onPressed: () {},
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSystemStatusCard(BuildContext context, DeviceState state) {
-    return Container(
-      padding: const EdgeInsets.all(AppTheme.spaceLg),
-      decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 14,
-                      height: 14,
-                      decoration: BoxDecoration(
-                        color: AppTheme.primaryContainer,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: AppTheme.spaceSm),
-                    Text(
-                      'ESP32 Core Telemetry',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: 1.0,
-                        color: AppTheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'System Status: ${_formatSystemState(state.systemState)}',
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w400,
-                    color: AppTheme.onSurface,
-                  ),
-                ),
-                Text(
-                  'All sensors operating normally',
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: AppTheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Container(
-            width: 48,
-            height: 48,
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainer,
-              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-            ),
-            child: const Icon(
-              Icons.agriculture,
-              color: AppTheme.primaryContainer,
-              size: 28,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildFeedAndHopperCards(BuildContext context, DeviceState state) {
-    return Row(
-      children: [
-        Expanded(
-          child: _buildFeedCard(context, state),
-        ),
-        const SizedBox(width: AppTheme.spaceMd),
-        Expanded(
-          child: _buildHopperCard(context, state),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildFeedCard(BuildContext context, DeviceState state) {
     return Container(
       padding: const EdgeInsets.all(AppTheme.spaceLg),
       decoration: BoxDecoration(
@@ -436,377 +286,469 @@ class HomeScreen extends ConsumerWidget {
             children: [
               Row(
                 children: [
-                  const Icon(
-                    Icons.scale,
-                    color: AppTheme.primary,
-                    size: 16,
+                  Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: sourceColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: AppTheme.spaceSm),
+                  Text(
+                    sourceLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 1.0,
+                      color: sourceColor,
+                    ),
                   ),
                 ],
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 2,
-                ),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceContainer,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                ),
-                child: Text(
-                  'Tray 1',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: AppTheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
               Text(
-                '${state.feedWeightG}',
+                'updated ${_formatAge(age)} ago',
                 style: TextStyle(
-                  fontSize: 32,
-                  fontWeight: FontWeight.w400,
-                  color: AppTheme.onSurface,
-                ),
-              ),
-              const SizedBox(width: 4),
-              Text(
-                'g',
-                style: TextStyle(
-                  fontSize: 16,
+                  fontSize: 11,
                   color: AppTheme.onSurfaceVariant,
                 ),
               ),
             ],
           ),
-          Text(
-            'Current tray weight',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: AppTheme.onSurfaceVariant,
-            ),
+          const SizedBox(height: AppTheme.spaceSm),
+          _infoRow('ESP32', settings?.baseUrl ?? 'not configured'),
+          if (state.esp32Host != null) _infoRow('Device IP', state.esp32Host!),
+          if (state.wifiIp != null) _infoRow('Wi-Fi IP', state.wifiIp!),
+          _infoRow(
+            'Wi-Fi',
+            state.source == TelemetrySource.cloud
+                ? 'unknown (cloud)'
+                : (state.wifiConnected ? 'connected' : 'disconnected'),
           ),
+          if (state.wifiRssi != null) _infoRow('RSSI', '${state.wifiRssi} dBm'),
+          if (state.firmware != null) _infoRow('Firmware', state.firmware!),
+          if (state.uptimeMs != null)
+            _infoRow('Uptime', _formatDuration(state.uptimeMs!)),
+          if (localCtrl.lastError != null &&
+              state.source != TelemetrySource.local)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                'Last local error: ${localCtrl.lastError}',
+                style: const TextStyle(fontSize: 11, color: AppTheme.error),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
         ],
       ),
     );
   }
+
+  // ------------------------------------------------------------------
+  // B. HX711 feed bowl
+  // ------------------------------------------------------------------
+
+  Widget _buildScaleCard(BuildContext context, DeviceState state) {
+    final weightText = state.scaleWeightG == null
+        ? '—'
+        : '${state.scaleWeightG!.toStringAsFixed(1)} g';
+    final calibrated = state.scaleCalibrated == true;
+
+    return _SensorCard(
+      icon: Icons.scale,
+      title: 'Feed Bowl — HX711',
+      statusChip: _statusChip(
+        state.scaleReady == true ? 'READY' : 'NOT READY',
+        state.scaleReady == true ? AppTheme.primary : AppTheme.outline,
+      ),
+      children: [
+        _metricRow('Raw counts', '${state.scaleRawCounts ?? '—'}'),
+        _metricRow(
+          'Weight',
+          calibrated ? weightText : '$weightText (uncalibrated)',
+        ),
+        _metricRow('Calibration', calibrated ? 'calibrated' : 'UNCALIBRATED'),
+        _metricRow(
+          'Validity',
+          _boolLabel(state.scaleValid),
+          valueColor: _validColor(state.scaleValid),
+        ),
+        _metricRow(
+          'Freshness',
+          _boolLabel(state.scaleFresh),
+          valueColor: _validColor(state.scaleFresh),
+        ),
+        if (state.scaleSampleAgeMs != null)
+          _metricRow('Sample age', '${state.scaleSampleAgeMs} ms'),
+        if (state.scaleValid == false)
+          const Padding(
+            padding: EdgeInsets.only(top: 4),
+            child: Text(
+              'Invalid sample — value shown is raw/uncalibrated only',
+              style: TextStyle(fontSize: 11, color: AppTheme.error),
+            ),
+          ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // C. HC-SR04 feed hopper
+  // ------------------------------------------------------------------
 
   Widget _buildHopperCard(BuildContext context, DeviceState state) {
-    return Container(
-      padding: const EdgeInsets.all(AppTheme.spaceLg),
-      decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+    final pct = state.hopperPercent;
+    return _SensorCard(
+      icon: Icons.grain,
+      title: 'Feed Hopper — HC-SR04',
+      statusChip: _statusChip(
+        pct == null ? 'NO DATA' : '${pct.clamp(0, 100).round()}%',
+        pct == null ? AppTheme.outline : AppTheme.primary,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  const Icon(
-                    Icons.grain,
-                    color: AppTheme.primary,
-                    size: 16,
-                  ),
-                ],
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 2,
-                ),
-                decoration: BoxDecoration(
-                  color: AppTheme.primaryFixed,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                ),
-                child: Text(
-                  _formatHopperStatus(state.hopperStatus, state.hopperPercent),
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: AppTheme.onPrimaryFixed,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              // Vertical fill meter
-              Container(
-                width: 40,
-                height: 112,
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceContainer,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                ),
-                padding: const EdgeInsets.all(4),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    Container(
-                      width: double.infinity,
-                      height: _getHopperFillHeight(state.hopperStatus, state.hopperPercent),
-                      decoration: BoxDecoration(
-                        color: AppTheme.primaryContainer,
-                        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Feed level',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: AppTheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildWaterCards(BuildContext context, DeviceState state) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Water',
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w500,
-                letterSpacing: 1.0,
-                color: AppTheme.onSurfaceVariant,
-              ),
-            ),
-            Text(
-              '1.8 Bar',
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                color: AppTheme.secondary,
-              ),
-            ),
-          ],
+        _metricRow(
+          'Distance',
+          state.hopperDistanceCm == null
+              ? '—'
+              : '${state.hopperDistanceCm!.toStringAsFixed(1)} cm',
         ),
-        const SizedBox(height: AppTheme.spaceSm),
-        Row(
-          children: [
-            Expanded(
-              child: _buildWaterCard(
-                context,
-                'Main Reservoir',
-                Icons.water_drop,
-                _formatReservoirStatus(state.reservoirStatus),
-                state.reservoirStatus == ReservoirStatus.ok ? 80 : 20,
-              ),
-            ),
-            const SizedBox(width: AppTheme.spaceMd),
-            Expanded(
-              child: _buildWaterCard(
-                context,
-                'Drinking Trough',
-                Icons.waves,
-                _formatTroughStatus(state.troughStatus),
-                state.troughStatus == TroughStatus.ok ? 95 : 30,
-              ),
-            ),
-          ],
+        _metricRow('Fill', pct == null ? '—' : '${pct.clamp(0, 100).round()}%'),
+        if (state.hopperValidPings != null)
+          _metricRow('Valid pings', '${state.hopperValidPings}'),
+        _metricRow(
+          'Validity',
+          _boolLabel(state.hopperValid),
+          valueColor: _validColor(state.hopperValid),
+        ),
+        _metricRow(
+          'Freshness',
+          _boolLabel(state.hopperFresh),
+          valueColor: _validColor(state.hopperFresh),
+        ),
+        if (state.hopperCycleAgeMs != null)
+          _metricRow('Cycle age', '${state.hopperCycleAgeMs} ms'),
+        const Padding(
+          padding: EdgeInsets.only(top: 4),
+          child: Text(
+            'Echo response valid ≠ physically verified fill level',
+            style: TextStyle(fontSize: 11, color: AppTheme.onSurfaceVariant),
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildWaterCard(
-    BuildContext context,
-    String title,
-    IconData icon,
-    String status,
-    double fillPercentage,
-  ) {
+  // ------------------------------------------------------------------
+  // D. Main reservoir (single float, P25)
+  // ------------------------------------------------------------------
+
+  Widget _buildReservoirCard(BuildContext context, DeviceState state) {
+    final rs = state.reservoirState;
+    final label = rs.readableLabel;
+    final color = switch (rs) {
+      ReservoirState.waterAvailable => AppTheme.primary,
+      ReservoirState.reservoirEmpty => AppTheme.error,
+      ReservoirState.unknown => AppTheme.outline,
+    };
+    return _SensorCard(
+      icon: Icons.water_drop,
+      title: 'Main Reservoir — Float P${state.reservoirPin ?? 25}',
+      statusChip: _statusChip(label, color),
+      children: [
+        _metricRow('State', label),
+        _metricRow('Raw GPIO', '${state.reservoirRaw ?? '—'}'),
+        _metricRow('Debounced', '${state.reservoirDebounced ?? '—'}'),
+        const Padding(
+          padding: EdgeInsets.only(top: 4),
+          child: Text(
+            'Single reservoir float — no trough monitoring',
+            style: TextStyle(fontSize: 11, color: AppTheme.onSurfaceVariant),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // E. Water pump (display-only this stage)
+  // ------------------------------------------------------------------
+
+  Widget _buildPumpCard(BuildContext context, DeviceState state) {
+    final outputOn = state.pumpOutput == true;
+    return _SensorCard(
+      icon: Icons.opacity,
+      title: 'Water Pump',
+      statusChip: _statusChip(
+        outputOn ? 'ON' : 'OFF',
+        outputOn ? AppTheme.primary : AppTheme.outline,
+      ),
+      children: [
+        _metricRow('Output (commanded)', outputOn ? 'ON' : 'OFF'),
+        _metricRow(
+          'Firmware state',
+          formatFirmwareState(state.pumpFirmwareState),
+        ),
+        _metricRow(
+          'Reservoir lockout',
+          _boolLabel(state.pumpLockout),
+          valueColor: state.pumpLockout == true ? AppTheme.error : null,
+        ),
+        _metricRow(
+          'Fault',
+          _boolLabel(state.pumpFault),
+          valueColor: state.pumpFault == true ? AppTheme.error : null,
+        ),
+        const Padding(
+          padding: EdgeInsets.only(top: 6),
+          child: Row(
+            children: [
+              Icon(
+                Icons.lock_outline,
+                size: 14,
+                color: AppTheme.onSurfaceVariant,
+              ),
+              SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Manual pump control arrives in a later stage (authenticated). '
+                  'Output is the commanded GPIO latch, not motor confirmation.',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // F. Feed auger
+  // ------------------------------------------------------------------
+
+  Widget _buildAugerCard(BuildContext context, DeviceState state) {
+    final outputOn = state.augerOutput == true;
+    return _SensorCard(
+      icon: Icons.settings_input_component,
+      title: 'Feed Auger',
+      statusChip: _statusChip(
+        outputOn ? 'ON' : 'OFF',
+        outputOn ? AppTheme.primary : AppTheme.outline,
+      ),
+      children: [
+        _metricRow('Output (commanded)', outputOn ? 'ON' : 'OFF'),
+        _metricRow(
+          'Firmware state',
+          formatFirmwareState(state.augerFirmwareState),
+        ),
+        _metricRow(
+          'Fault',
+          _boolLabel(state.augerFault),
+          valueColor: state.augerFault == true ? AppTheme.error : null,
+        ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // G. Safety banner
+  // ------------------------------------------------------------------
+
+  Widget _buildSafetyBanner(BuildContext context, DeviceState state) {
+    final interlocks = state.safetyInterlocks;
+    final faults = state.faults;
+
     return Container(
+      margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
       padding: const EdgeInsets.all(AppTheme.spaceMd),
       decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
+        color: AppTheme.errorContainer,
         borderRadius: BorderRadius.circular(AppTheme.radiusLg),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Container(
-                width: 28,
-                height: 28,
-                decoration: BoxDecoration(
-                  color: AppTheme.secondaryFixed,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                ),
-                child: Icon(
-                  icon,
-                  color: AppTheme.onSecondaryFixed,
-                  size: 18,
-                ),
-              ),
-              Flexible(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
+          // Safety interlocks (protection conditions)
+          if (interlocks.isNotEmpty) ...[
+            Row(
+              children: [
+                const Icon(Icons.lock, color: AppTheme.error, size: 20),
+                const SizedBox(width: AppTheme.spaceSm),
+                const Text(
+                  'Safety Status',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.error,
                   ),
-                  decoration: BoxDecoration(
-                    color: AppTheme.primaryFixed,
-                    borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                  ),
-                  child: Text(
-                    status,
-                    style: TextStyle(
-                      fontSize: 9,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: 1.0,
-                      color: AppTheme.onPrimaryFixed,
+                ),
+              ],
+            ),
+            const SizedBox(height: AppTheme.spaceSm),
+            ...interlocks.map(
+              (interlock) => Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      margin: const EdgeInsets.only(top: 6),
+                      decoration: const BoxDecoration(
+                        color: AppTheme.error,
+                        shape: BoxShape.circle,
+                      ),
                     ),
-                    overflow: TextOverflow.ellipsis,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            interlock.shortLabel,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.error,
+                            ),
+                          ),
+                          Text(
+                            interlock.explanation,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.onErrorContainer,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (faults.isNotEmpty) const SizedBox(height: AppTheme.spaceMd),
+          ],
+          // Hardware/system faults
+          if (faults.isNotEmpty) ...[
+            Row(
+              children: [
+                const Icon(
+                  Icons.warning_amber,
+                  color: AppTheme.error,
+                  size: 20,
+                ),
+                const SizedBox(width: AppTheme.spaceSm),
+                const Text(
+                  'System Faults',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.error,
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 9,
-              fontWeight: FontWeight.w500,
-              letterSpacing: 1.0,
-              color: AppTheme.onSurfaceVariant,
+              ],
             ),
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 2),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                status,
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: AppTheme.onSurface,
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Container(
-            height: 8,
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainer,
-              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+            const SizedBox(height: AppTheme.spaceSm),
+            Wrap(
+              spacing: AppTheme.spaceSm,
+              runSpacing: AppTheme.spaceSm,
+              children: faults
+                  .map(
+                    (f) => Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AppTheme.spaceSm,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.error.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+                      ),
+                      child: Text(
+                        formatFaultCode(f),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: AppTheme.error,
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(),
             ),
-            child: FractionallySizedBox(
-              widthFactor: fillPercentage / 100,
-              alignment: Alignment.centerLeft,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: AppTheme.secondary,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                ),
-              ),
-            ),
-          ),
+          ],
         ],
       ),
     );
   }
 
-  Widget _buildActionButtons(BuildContext context, WidgetRef ref, DeviceState state) {
-    final canFeed = state.canFeed();
-    final canRefill = state.canRefillWater();
+  // ------------------------------------------------------------------
+  // Action buttons (unchanged command routing; Refill Water removed)
+  // ------------------------------------------------------------------
+
+  Widget _buildActionButtons(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceState state,
+  ) {
+    final canFeed = state.canFeed;
 
     return Column(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: ElevatedButton(
-                onPressed: canFeed
-                    ? () => _showFeedConfirmation(context, ref)
-                    : null,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.primaryContainer,
-                  foregroundColor: AppTheme.onPrimary,
-                  minimumSize: const Size(0, 54),
-                ),
-                child: const Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.set_meal, size: 20),
-                    SizedBox(width: 8),
-                    Text('Feed Now'),
-                  ],
-                ),
-              ),
+        SizedBox(
+          width: double.infinity,
+          child: ElevatedButton(
+            onPressed: canFeed
+                ? () => _showFeedConfirmation(context, ref)
+                : null,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryContainer,
+              foregroundColor: AppTheme.onPrimary,
+              minimumSize: const Size(0, 54),
             ),
-            const SizedBox(width: AppTheme.spaceMd),
-            Expanded(
-              child: ElevatedButton(
-                onPressed: canRefill
-                    ? () => _showWaterConfirmation(context, ref)
-                    : null,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.secondary,
-                  foregroundColor: AppTheme.onSecondary,
-                  minimumSize: const Size(0, 54),
-                ),
-                child: const Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.water_drop, size: 20),
-                    SizedBox(width: 8),
-                    Text('Refill Water'),
-                  ],
-                ),
-              ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.set_meal, size: 20),
+                SizedBox(width: 8),
+                Text('Feed Now'),
+              ],
             ),
-          ],
+          ),
         ),
         const SizedBox(height: AppTheme.spaceSm),
-        // Safety control row: Emergency Stop, Reset Faults, Tare Scale
+        // Disabled manual pump placeholder — control arrives in a later stage.
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: null,
+            icon: const Icon(Icons.water_drop, size: 18),
+            label: const Text('Pump Control — coming soon'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: AppTheme.onSurfaceVariant,
+              disabledForegroundColor: AppTheme.onSurfaceVariant,
+              minimumSize: const Size(0, 48),
+            ),
+          ),
+        ),
+        const SizedBox(height: AppTheme.spaceSm),
         Row(
           children: [
             Expanded(
               child: OutlinedButton(
-                onPressed: () => _sendCommand(context, ref, CommandType.emergencyStop),
+                onPressed: () =>
+                    _sendCommand(context, ref, CommandType.emergencyStop),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.error,
                   minimumSize: const Size(0, 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 10,
+                  ),
                 ),
                 child: const FittedBox(
                   fit: BoxFit.scaleDown,
@@ -824,11 +766,15 @@ class HomeScreen extends ConsumerWidget {
             const SizedBox(width: AppTheme.spaceSm),
             Expanded(
               child: OutlinedButton(
-                onPressed: () => _sendCommand(context, ref, CommandType.resetFaults),
+                onPressed: () =>
+                    _sendCommand(context, ref, CommandType.resetFaults),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.primary,
                   minimumSize: const Size(0, 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 10,
+                  ),
                 ),
                 child: const FittedBox(
                   fit: BoxFit.scaleDown,
@@ -846,11 +792,15 @@ class HomeScreen extends ConsumerWidget {
             const SizedBox(width: AppTheme.spaceSm),
             Expanded(
               child: OutlinedButton(
-                onPressed: () => _sendCommand(context, ref, CommandType.tareScale),
+                onPressed: () =>
+                    _sendCommand(context, ref, CommandType.tareScale),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.secondary,
                   minimumSize: const Size(0, 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 10,
+                  ),
                 ),
                 child: const FittedBox(
                   fit: BoxFit.scaleDown,
@@ -867,7 +817,7 @@ class HomeScreen extends ConsumerWidget {
             ),
           ],
         ),
-        if (!canFeed || !canRefill)
+        if (!canFeed)
           Container(
             margin: const EdgeInsets.only(top: AppTheme.spaceSm),
             padding: const EdgeInsets.symmetric(
@@ -879,41 +829,15 @@ class HomeScreen extends ConsumerWidget {
               borderRadius: BorderRadius.circular(AppTheme.radiusLg),
             ),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.lock_clock,
-                      color: AppTheme.outline,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      !canFeed ? 'Feed disabled' : 'Refill disabled',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: AppTheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppTheme.spaceSm,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surfaceVariant,
-                    borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                  ),
+                Icon(Icons.lock_clock, color: AppTheme.outline, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
                   child: Text(
-                    !canFeed ? 'Hopper safeguard' : 'Reservoir safeguard',
+                    'Feed disabled — check connection, E-stop, faults, and hopper status',
                     style: TextStyle(
-                      fontSize: 10,
+                      fontSize: 12,
                       fontWeight: FontWeight.w500,
-                      letterSpacing: 1.0,
                       color: AppTheme.onSurfaceVariant,
                     ),
                   ),
@@ -923,6 +847,14 @@ class HomeScreen extends ConsumerWidget {
           ),
       ],
     );
+  }
+
+  // ------------------------------------------------------------------
+  // ESP32 settings dialog
+  // ------------------------------------------------------------------
+
+  void _showEsp32Settings(BuildContext context) {
+    showDialog(context: context, builder: (_) => const _Esp32SettingsDialog());
   }
 
   void _showFeedConfirmation(BuildContext context, WidgetRef ref) {
@@ -939,20 +871,6 @@ class HomeScreen extends ConsumerWidget {
     );
   }
 
-  void _showWaterConfirmation(BuildContext context, WidgetRef ref) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => _WaterConfirmationSheet(
-        onConfirm: () {
-          Navigator.pop(sheetContext);
-          _sendCommand(context, ref, CommandType.refillWater);
-        },
-      ),
-    );
-  }
-
   /// Submit a command via [CommandRepository] and wait for ESP32 acknowledgement.
   Future<void> _sendCommand(
     BuildContext context,
@@ -964,7 +882,9 @@ class HomeScreen extends ConsumerWidget {
 
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
-      SnackBar(content: Text('Sending ${type.value} — awaiting ESP32 confirmation...')),
+      SnackBar(
+        content: Text('Sending ${type.value} — awaiting ESP32 confirmation...'),
+      ),
     );
 
     try {
@@ -979,9 +899,7 @@ class HomeScreen extends ConsumerWidget {
 
       final updated = await repo.commandStream
           .firstWhere(
-            (cmd) =>
-                cmd.id == sent.id &&
-                cmd.status != CommandStatus.pending,
+            (cmd) => cmd.id == sent.id && cmd.status != CommandStatus.pending,
           )
           .timeout(const Duration(seconds: 15));
 
@@ -1000,7 +918,9 @@ class HomeScreen extends ConsumerWidget {
       messenger.hideCurrentSnackBar();
       messenger.showSnackBar(
         SnackBar(
-          content: Text('${type.value} submitted — waiting for device response'),
+          content: Text(
+            '${type.value} submitted — waiting for device response',
+          ),
         ),
       );
     } catch (e) {
@@ -1012,67 +932,263 @@ class HomeScreen extends ConsumerWidget {
     }
   }
 
-  String _formatSystemState(SystemState state) {
-    switch (state) {
-      case SystemState.idle:
-        return 'Idle';
-      case SystemState.feeding:
-        return 'Feeding';
-      case SystemState.refilling:
-        return 'Refilling';
+  // ------------------------------------------------------------------
+  // Shared widgets / formatting
+  // ------------------------------------------------------------------
+
+  Widget _infoRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTheme.onSurfaceVariant,
+            ),
+          ),
+          Flexible(
+            child: Text(
+              value,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.onSurface,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _metricRow(String label, String value, {Color? valueColor}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTheme.onSurfaceVariant,
+            ),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: valueColor ?? AppTheme.onSurface,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _statusChip(String label, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.8,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  String _boolLabel(bool? v) => v == null ? 'unknown' : (v ? 'yes' : 'no');
+
+  Color? _validColor(bool? v) {
+    if (v == null) return AppTheme.onSurfaceVariant;
+    return v ? AppTheme.primary : AppTheme.error;
+  }
+
+  String _formatAge(Duration d) {
+    if (d.inSeconds < 60) return '${d.inSeconds}s';
+    if (d.inMinutes < 60) return '${d.inMinutes}m ${d.inSeconds % 60}s';
+    return '${d.inHours}h ${d.inMinutes % 60}m';
+  }
+
+  String _formatDuration(int ms) {
+    final d = Duration(milliseconds: ms);
+    if (d.inHours > 0) return '${d.inHours}h ${d.inMinutes % 60}m';
+    if (d.inMinutes > 0) return '${d.inMinutes}m ${d.inSeconds % 60}s';
+    return '${d.inSeconds}s';
+  }
+}
+
+/// Reusable card shell for sensor/actuator sections.
+class _SensorCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final Widget statusChip;
+  final List<Widget> children;
+
+  const _SensorCard({
+    required this.icon,
+    required this.title,
+    required this.statusChip,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(AppTheme.spaceLg),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Icon(icon, color: AppTheme.primary, size: 18),
+                  const SizedBox(width: 8),
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+              statusChip,
+            ],
+          ),
+          const SizedBox(height: AppTheme.spaceSm),
+          ...children,
+        ],
+      ),
+    );
+  }
+}
+
+/// Dialog for configuring the ESP32 local IP/port (persisted).
+class _Esp32SettingsDialog extends ConsumerStatefulWidget {
+  const _Esp32SettingsDialog();
+
+  @override
+  ConsumerState<_Esp32SettingsDialog> createState() =>
+      _Esp32SettingsDialogState();
+}
+
+class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
+  final _hostController = TextEditingController();
+  final _portController = TextEditingController();
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final settings = ref.read(esp32SettingsProvider);
+    if (settings != null) {
+      _hostController.text = settings.host;
+      _portController.text = '${settings.port}';
+    } else {
+      _hostController.text = Esp32Settings.configuredDefaultHost;
+      _portController.text = '${Esp32Settings.configuredDefaultPort}';
     }
   }
 
-  String _formatHopperStatus(HopperStatus status, double? hopperPercent) {
-    final label = switch (status) {
-      HopperStatus.full => 'Full',
-      HopperStatus.low => 'Low',
-      HopperStatus.empty => 'Empty',
-      HopperStatus.error => 'Error',
-    };
-    if (hopperPercent == null || status == HopperStatus.error) {
-      return label;
-    }
-    return '$label (${hopperPercent.clamp(0, 100).round()}%)';
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _portController.dispose();
+    super.dispose();
   }
 
-  double _getHopperFillHeight(HopperStatus status, double? hopperPercent) {
-    if (status == HopperStatus.error) return 0;
-    if (hopperPercent != null) {
-      return hopperPercent.clamp(0, 100).toDouble();
+  Future<void> _save() async {
+    final host = _hostController.text.trim();
+    final port = int.tryParse(_portController.text.trim()) ?? 0;
+    if (!Esp32Settings.isValidHost(host)) {
+      setState(() => _error = 'Invalid host address');
+      return;
     }
-    switch (status) {
-      case HopperStatus.full:
-        return 100;
-      case HopperStatus.low:
-        return 25;
-      case HopperStatus.empty:
-        return 0;
-      case HopperStatus.error:
-        return 0;
+    if (port < 1 || port > 65535) {
+      setState(() => _error = 'Port must be 1–65535');
+      return;
     }
-  }
-
-  String _formatReservoirStatus(ReservoirStatus status) {
-    switch (status) {
-      case ReservoirStatus.ok:
-        return 'OK';
-      case ReservoirStatus.low:
-        return 'Low';
-      case ReservoirStatus.error:
-        return 'Error';
+    try {
+      await ref
+          .read(esp32SettingsProvider.notifier)
+          .update(host: host, port: port);
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      setState(() => _error = '$e');
     }
   }
 
-  String _formatTroughStatus(TroughStatus status) {
-    switch (status) {
-      case TroughStatus.ok:
-        return 'OK';
-      case TroughStatus.low:
-        return 'Low';
-      case TroughStatus.error:
-        return 'Error';
-    }
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('ESP32 Connection'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Enter the ESP32 local IP address. It may change when the router '
+            'reassigns DHCP leases.',
+            style: TextStyle(fontSize: 12, color: AppTheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _hostController,
+            decoration: const InputDecoration(
+              labelText: 'ESP32 IP / hostname',
+              hintText: '192.168.1.50',
+              border: OutlineInputBorder(),
+            ),
+            keyboardType: TextInputType.url,
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _portController,
+            decoration: const InputDecoration(
+              labelText: 'Port',
+              border: OutlineInputBorder(),
+            ),
+            keyboardType: TextInputType.number,
+          ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _error!,
+                style: const TextStyle(fontSize: 12, color: AppTheme.error),
+              ),
+            ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(onPressed: _save, child: const Text('Save')),
+      ],
+    );
   }
 }
 
@@ -1149,27 +1265,23 @@ class _FeedConfirmationSheet extends StatelessWidget {
               color: AppTheme.surfaceContainerLow,
               borderRadius: BorderRadius.circular(AppTheme.radiusLg),
             ),
-            child: Column(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'Target Batch:',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppTheme.onSurfaceVariant,
-                      ),
-                    ),
-                    Text(
-                      '250 g',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.primary,
-                      ),
-                    ),
-                  ],
+                Text(
+                  'Target Batch:',
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                ),
+                Text(
+                  '250 g',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.primary,
+                  ),
                 ),
               ],
             ),
@@ -1190,111 +1302,6 @@ class _FeedConfirmationSheet extends StatelessWidget {
                   Icon(Icons.check_circle, size: 20),
                   SizedBox(width: 8),
                   Text('Confirm Dispense'),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: AppTheme.spaceSm),
-          SizedBox(
-            width: double.infinity,
-            height: 48,
-            child: TextButton(
-              onPressed: () => Navigator.pop(context),
-              style: TextButton.styleFrom(
-                backgroundColor: AppTheme.surfaceContainer,
-                foregroundColor: AppTheme.onSurface,
-              ),
-              child: const Text('Cancel'),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _WaterConfirmationSheet extends StatelessWidget {
-  final VoidCallback onConfirm;
-
-  const _WaterConfirmationSheet({required this.onConfirm});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(top: 100),
-      decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusXl),
-      ),
-      padding: const EdgeInsets.all(AppTheme.spaceLg),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 48,
-            height: 6,
-            margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-            ),
-          ),
-          Row(
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: AppTheme.secondaryFixed,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-                ),
-                child: const Icon(
-                  Icons.water_drop,
-                  color: AppTheme.onSecondaryFixed,
-                  size: 28,
-                ),
-              ),
-              const SizedBox(width: AppTheme.spaceMd),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Refill Water Now?',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w400,
-                        color: AppTheme.onSurface,
-                      ),
-                    ),
-                    Text(
-                      'Will activate the water pump',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppTheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppTheme.spaceMd),
-          SizedBox(
-            width: double.infinity,
-            height: 52,
-            child: ElevatedButton(
-              onPressed: onConfirm,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.secondary,
-                foregroundColor: AppTheme.onSecondary,
-              ),
-              child: const Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.check_circle, size: 20),
-                  SizedBox(width: 8),
-                  Text('Confirm Refill'),
                 ],
               ),
             ),

@@ -1,156 +1,395 @@
-/// Device state model
-/// Represents the current state of the ESP32 device
+import 'esp32_telemetry.dart';
+
+/// Where the currently displayed telemetry came from.
+enum TelemetrySource {
+  none, // nothing available — offline
+  local, // live ESP32 /telemetry over LAN
+  cloud, // Supabase device_state fallback (coarser, possibly stale)
+}
+
+enum ReservoirState {
+  unknown,
+  waterAvailable,
+  reservoirEmpty;
+
+  static ReservoirState fromFirmware(String s) => switch (s) {
+    'WATER_AVAILABLE' => ReservoirState.waterAvailable,
+    'RESERVOIR_EMPTY' => ReservoirState.reservoirEmpty,
+    _ => ReservoirState.unknown,
+  };
+
+  /// Best-effort mapping from the legacy cloud `reservoir_status` column
+  /// ('ok' | 'low' | 'error'). 'low' meant reservoir dry -> treated as empty.
+  static ReservoirState fromCloudStatus(String s) => switch (s) {
+    'ok' => ReservoirState.waterAvailable,
+    'low' => ReservoirState.reservoirEmpty,
+    _ => ReservoirState.unknown,
+  };
+
+  String get readableLabel => switch (this) {
+    ReservoirState.waterAvailable => 'Water Available',
+    ReservoirState.reservoirEmpty => 'Reservoir Empty',
+    ReservoirState.unknown => 'Unknown',
+  };
+}
+
+/// Safety interlocks (protection conditions) that are not hardware faults.
+enum SafetyInterlock {
+  emergencyStop,
+  reservoirEmptyLockout;
+
+  String get shortLabel => switch (this) {
+    SafetyInterlock.emergencyStop => 'EMERGENCY STOP',
+    SafetyInterlock.reservoirEmptyLockout => 'PUMP LOCKED',
+  };
+
+  String get description => switch (this) {
+    SafetyInterlock.emergencyStop =>
+      'Emergency stop is active — all operations are disabled.',
+    SafetyInterlock.reservoirEmptyLockout =>
+      'The water pump is disabled because the main water reservoir is empty.',
+  };
+
+  String get explanation => switch (this) {
+    SafetyInterlock.emergencyStop => 'Emergency stop triggered',
+    SafetyInterlock.reservoirEmptyLockout => 'Main reservoir empty',
+  };
+}
+
+/// Helper to convert ESP32 fault codes to readable labels.
+String formatFaultCode(String code) {
+  return switch (code) {
+    'PUMP_TIMEOUT_FAULT' => 'Pump Timeout',
+    'FEED_TIMEOUT_FAULT' => 'Feed Timeout',
+    'SENSOR_ERROR' => 'Sensor Error',
+    'COMMUNICATION_ERROR' => 'Communication Error',
+    _ => code.replaceAll('_', ' ').toTitleCase(),
+  };
+}
+
+extension StringExtension on String {
+  String toTitleCase() {
+    return split(' ')
+        .map(
+          (word) => word.isEmpty
+              ? ''
+              : '${word[0].toUpperCase()}${word.substring(1).toLowerCase()}',
+        )
+        .join(' ');
+  }
+}
+
+/// Format ESP32 firmware state identifiers to readable labels.
+String formatFirmwareState(String? state) {
+  if (state == null || state.isEmpty) return '—';
+  return switch (state) {
+    'WATER_IDLE' => 'Idle',
+    'WATER_REFILLING' => 'Refilling',
+    'WATER_TANK_EMPTY_LOCKOUT' => 'Tank Empty Lockout',
+    'WATER_PUMP_TIMEOUT_FAULT' => 'Pump Timeout Fault',
+    'FEED_IDLE' => 'Idle',
+    'FEED_DISPENSING' => 'Dispensing',
+    'FEED_TIMEOUT_FAULT' => 'Feed Timeout Fault',
+    _ => state.replaceAll('_', ' ').toTitleCase(),
+  };
+}
+
+/// Unified dashboard-facing device state. Populated either from the ESP32
+/// local /telemetry endpoint (complete data) or from the Supabase
+/// device_state row (coarser — fields the cloud schema cannot provide stay
+/// null and the UI shows them as unknown rather than fabricated).
 class DeviceState {
-  final int feedWeightG;
+  final TelemetrySource source;
+  final DateTime updatedAt; // when this state was received/built
+
+  // Device identity & connectivity
+  final String? deviceId;
+  final String? firmware;
+  final int? uptimeMs;
+  final bool? timeSynced;
+  final bool wifiConnected;
+  final int? wifiRssi;
+  final String? wifiIp;
+  final String? esp32Host; // configured local address (local source only)
+
+  // HX711 feed bowl
+  final bool? scaleReady;
+  final int? scaleRawCounts;
+  final double? scaleWeightG;
+  final bool? scaleCalibrated;
+  final bool? scaleValid;
+  final bool? scaleFresh;
+  final int? scaleSampleAgeMs;
+
+  // HC-SR04 feed hopper
+  final double? hopperDistanceCm;
   final double? hopperPercent;
-  final HopperStatus hopperStatus;
-  final ReservoirStatus reservoirStatus;
-  final TroughStatus troughStatus;
-  final SystemState systemState;
-  final DateTime lastSeen;
+  final int? hopperValidPings;
+  final bool? hopperValid;
+  final bool? hopperFresh;
+  final int? hopperCycleAgeMs;
+
+  // Main reservoir float (P25) — the only float switch
+  final int? reservoirPin;
+  final int? reservoirRaw;
+  final int? reservoirDebounced;
+  final ReservoirState reservoirState;
+
+  // Water pump — commanded GPIO state, not mechanical confirmation
+  final bool? pumpOutput;
+  final String? pumpFirmwareState;
+  final bool? pumpLockout;
+  final bool? pumpFault;
+
+  // Feed auger — commanded GPIO state, not mechanical confirmation
+  final bool? augerOutput;
+  final String? augerFirmwareState;
+  final bool? augerFault;
+
+  // System safety
+  final bool? estop;
+  final List<String>
+  faults; // Hardware/system faults only (RESERVOIR_LOCKOUT excluded)
+
+  // Cloud-only metadata
+  final DateTime? cloudLastSeen;
 
   const DeviceState({
-    required this.feedWeightG,
+    required this.source,
+    required this.updatedAt,
+    this.deviceId,
+    this.firmware,
+    this.uptimeMs,
+    this.timeSynced,
+    this.wifiConnected = false,
+    this.wifiRssi,
+    this.wifiIp,
+    this.esp32Host,
+    this.scaleReady,
+    this.scaleRawCounts,
+    this.scaleWeightG,
+    this.scaleCalibrated,
+    this.scaleValid,
+    this.scaleFresh,
+    this.scaleSampleAgeMs,
+    this.hopperDistanceCm,
     this.hopperPercent,
-    required this.hopperStatus,
-    required this.reservoirStatus,
-    required this.troughStatus,
-    required this.systemState,
-    required this.lastSeen,
+    this.hopperValidPings,
+    this.hopperValid,
+    this.hopperFresh,
+    this.hopperCycleAgeMs,
+    this.reservoirPin,
+    this.reservoirRaw,
+    this.reservoirDebounced,
+    this.reservoirState = ReservoirState.unknown,
+    this.pumpOutput,
+    this.pumpFirmwareState,
+    this.pumpLockout,
+    this.pumpFault,
+    this.augerOutput,
+    this.augerFirmwareState,
+    this.augerFault,
+    this.estop,
+    this.faults = const [],
+    this.cloudLastSeen,
   });
 
-  factory DeviceState.fromJson(Map<String, dynamic> json) {
-    return DeviceState(
-      feedWeightG: json['feed_weight_g'] as int,
-      hopperPercent: (json['hopper_percent'] as num?)?.toDouble(),
-      hopperStatus: HopperStatus.fromString(json['hopper_status'] as String),
-      reservoirStatus: ReservoirStatus.fromString(json['reservoir_status'] as String),
-      troughStatus: TroughStatus.fromString(json['trough_status'] as String),
-      systemState: SystemState.fromString(json['system_state'] as String),
-      lastSeen: DateTime.parse(json['last_seen'] as String),
-    );
-  }
-
-  Map<String, dynamic> toJson() {
-    return {
-      'feed_weight_g': feedWeightG,
-      if (hopperPercent != null) 'hopper_percent': hopperPercent,
-      'hopper_status': hopperStatus.value,
-      'reservoir_status': reservoirStatus.value,
-      'trough_status': troughStatus.value,
-      'system_state': systemState.value,
-      'last_seen': lastSeen.toIso8601String(),
-    };
-  }
-
-  /// Check if device is online (last seen within threshold)
-  bool isOnline(Duration threshold) {
-    return DateTime.now().difference(lastSeen) < threshold;
-  }
-
-  /// Check if any sensor is in error state
-  bool hasSensorError() {
-    return hopperStatus == HopperStatus.error ||
-        reservoirStatus == ReservoirStatus.error ||
-        troughStatus == TroughStatus.error;
-  }
-
-  /// Check if feeding can be performed
-  bool canFeed() {
-    return !hasSensorError() &&
-        hopperStatus != HopperStatus.empty &&
-        systemState != SystemState.feeding;
-  }
-
-  /// Check if water refill can be performed
-  bool canRefillWater() {
-    return !hasSensorError() &&
-        reservoirStatus != ReservoirStatus.low &&
-        reservoirStatus != ReservoirStatus.error;
-  }
-
-  DeviceState copyWith({
-    int? feedWeightG,
-    double? hopperPercent,
-    HopperStatus? hopperStatus,
-    ReservoirStatus? reservoirStatus,
-    TroughStatus? troughStatus,
-    SystemState? systemState,
-    DateTime? lastSeen,
+  /// Build from a live ESP32 /telemetry snapshot.
+  factory DeviceState.fromEsp32Telemetry(
+    Esp32Telemetry t,
+    String host, {
+    required DateTime receivedAt,
   }) {
     return DeviceState(
-      feedWeightG: feedWeightG ?? this.feedWeightG,
-      hopperPercent: hopperPercent ?? this.hopperPercent,
-      hopperStatus: hopperStatus ?? this.hopperStatus,
-      reservoirStatus: reservoirStatus ?? this.reservoirStatus,
-      troughStatus: troughStatus ?? this.troughStatus,
-      systemState: systemState ?? this.systemState,
-      lastSeen: lastSeen ?? this.lastSeen,
+      source: TelemetrySource.local,
+      updatedAt: receivedAt,
+      deviceId: t.deviceId.isEmpty ? null : t.deviceId,
+      firmware: t.firmware.isEmpty ? null : t.firmware,
+      uptimeMs: t.uptimeMs,
+      timeSynced: t.timeSynced,
+      wifiConnected: t.wifi.connected,
+      wifiRssi: t.wifi.connected ? t.wifi.rssi : null,
+      wifiIp: t.wifi.connected && t.wifi.ip.isNotEmpty ? t.wifi.ip : null,
+      esp32Host: host,
+      scaleReady: t.scale.ready,
+      scaleRawCounts: t.scale.rawCounts,
+      scaleWeightG: t.scale.weightG,
+      scaleCalibrated: t.scale.calibrated,
+      scaleValid: t.scale.valid,
+      scaleFresh: t.scale.fresh,
+      scaleSampleAgeMs: t.scale.sampleAgeMs >= 0 ? t.scale.sampleAgeMs : null,
+      hopperDistanceCm: t.hopper.distanceCm,
+      hopperPercent: t.hopper.percent,
+      hopperValidPings: t.hopper.validPings,
+      hopperValid: t.hopper.valid,
+      hopperFresh: t.hopper.fresh,
+      hopperCycleAgeMs: t.hopper.cycleAgeMs >= 0 ? t.hopper.cycleAgeMs : null,
+      reservoirPin: t.reservoir.pin,
+      reservoirRaw: t.reservoir.raw,
+      reservoirDebounced: t.reservoir.debounced,
+      reservoirState: ReservoirState.fromFirmware(t.reservoir.state),
+      pumpOutput: t.pump.output == 'ON',
+      pumpFirmwareState: t.pump.firmwareState,
+      pumpLockout: t.pump.lockout,
+      pumpFault: t.pump.fault,
+      augerOutput: t.auger.output == 'ON',
+      augerFirmwareState: t.auger.firmwareState,
+      augerFault: t.auger.fault,
+      estop: t.safety.estop,
+      faults: t.safety.faults.where((f) => f != 'RESERVOIR_LOCKOUT').toList(),
     );
   }
-}
 
-enum HopperStatus {
-  full('full'),
-  low('low'),
-  empty('empty'),
-  error('error');
+  /// Build from a Supabase `device_state` row. The cloud schema is coarser:
+  /// no raw counts, no per-sample freshness/validity, no actuator GPIO, no
+  /// uptime/IP — those stay null and the UI must show them as unknown.
+  /// Legacy trough fields are intentionally ignored (switch removed).
+  factory DeviceState.fromCloudJson(Map<String, dynamic> json) {
+    final reservoirStatus = json['reservoir_status'] as String? ?? 'error';
+    final hopperStatus = json['hopper_status'] as String? ?? 'error';
+    final systemState = json['system_state'] as String? ?? 'idle';
 
-  final String value;
-  const HopperStatus(this.value);
+    DateTime? lastSeen;
+    try {
+      lastSeen = DateTime.parse(json['last_seen'] as String? ?? '');
+    } catch (_) {
+      lastSeen = null;
+    }
 
-  static HopperStatus fromString(String value) {
-    return HopperStatus.values.firstWhere(
-      (e) => e.value == value,
-      orElse: () => HopperStatus.error,
+    final scaleOk = json['scale_ok'] as bool?;
+    final reservoirDry = json['reservoir_dry'] as bool?;
+    final weightG = (json['feed_weight_g'] as num?)?.toDouble();
+
+    return DeviceState(
+      source: TelemetrySource.cloud,
+      updatedAt: DateTime.now(),
+      deviceId: null,
+      firmware: null,
+      uptimeMs: null,
+      timeSynced: null,
+      wifiConnected: false, // unknown over cloud path
+      wifiRssi: null,
+      wifiIp: null,
+      esp32Host: null,
+      scaleReady: null,
+      scaleRawCounts: null,
+      scaleWeightG: weightG,
+      scaleCalibrated: null, // unknown — firmware reports uncalibrated anyway
+      scaleValid: scaleOk, // cloud 'scale_ok' ~ "responded recently"
+      scaleFresh: scaleOk,
+      scaleSampleAgeMs: null,
+      hopperDistanceCm: (json['hopper_cm'] as num?)?.toDouble(),
+      hopperPercent: (json['hopper_percent'] as num?)?.toDouble(),
+      hopperValidPings: null,
+      hopperValid: hopperStatus != 'error',
+      hopperFresh: null,
+      hopperCycleAgeMs: null,
+      reservoirPin: null,
+      reservoirRaw: null,
+      reservoirDebounced: null,
+      reservoirState: reservoirDry == true
+          ? ReservoirState.reservoirEmpty
+          : ReservoirState.fromCloudStatus(reservoirStatus),
+      pumpOutput: null,
+      pumpFirmwareState: null,
+      pumpLockout: null,
+      pumpFault: null,
+      augerOutput: null,
+      augerFirmwareState: systemState == 'feeding' ? 'DISPENSING' : 'FEED_IDLE',
+      augerFault: null,
+      estop: null,
+      faults: const [],
+      cloudLastSeen: lastSeen,
     );
   }
-}
 
-enum ReservoirStatus {
-  ok('ok'),
-  low('low'),
-  error('error');
+  /// Minimal offline placeholder.
+  factory DeviceState.offline() => DeviceState(
+    source: TelemetrySource.none,
+    updatedAt: DateTime.now(),
+    wifiConnected: false,
+    reservoirState: ReservoirState.unknown,
+  );
 
-  final String value;
-  const ReservoirStatus(this.value);
-
-  static ReservoirStatus fromString(String value) {
-    return ReservoirStatus.values.firstWhere(
-      (e) => e.value == value,
-      orElse: () => ReservoirStatus.error,
-    );
+  /// Feed Now is allowed when we have a live-ish state, no E-stop, the auger
+  /// isn't already dispensing, the hopper isn't reported empty, and no sensor
+  /// is in a known error state. The ESP32 remains authoritative — this is a
+  /// UI-level enablement hint only.
+  bool get canFeed {
+    if (source == TelemetrySource.none) return false;
+    if (estop == true) return false;
+    if (augerOutput == true || augerFirmwareState == 'DISPENSING') return false;
+    if (hopperPercent != null && hopperPercent! <= 0) return false;
+    if (hopperValid == false) return false;
+    return true;
   }
-}
 
-enum TroughStatus {
-  ok('ok'),
-  low('low'),
-  error('error');
+  /// True when this state is fresh enough to be called "live".
+  /// Local telemetry is polled ~1/s, so 5 s covers a few missed cycles;
+  /// cloud data uses its own last_seen via [cloudAge].
+  bool get isLiveLocal =>
+      source == TelemetrySource.local &&
+      DateTime.now().difference(updatedAt) < const Duration(seconds: 5);
 
-  final String value;
-  const TroughStatus(this.value);
-
-  static TroughStatus fromString(String value) {
-    return TroughStatus.values.firstWhere(
-      (e) => e.value == value,
-      orElse: () => TroughStatus.error,
-    );
+  /// Safety interlocks derived from the current state. These are not hardware
+  /// faults but protection conditions (e.g., pump locked out due to empty reservoir).
+  List<SafetyInterlock> get safetyInterlocks {
+    final interlocks = <SafetyInterlock>[];
+    if (estop == true) {
+      interlocks.add(SafetyInterlock.emergencyStop);
+    }
+    if (pumpLockout == true &&
+        reservoirState == ReservoirState.reservoirEmpty) {
+      interlocks.add(SafetyInterlock.reservoirEmptyLockout);
+    }
+    return interlocks;
   }
-}
 
-enum SystemState {
-  idle('idle'),
-  feeding('feeding'),
-  refilling('refilling');
+  /// Whether there are any active safety interlocks.
+  bool get hasSafetyInterlocks => safetyInterlocks.isNotEmpty;
 
-  final String value;
-  const SystemState(this.value);
+  Duration? get cloudAge =>
+      cloudLastSeen == null ? null : DateTime.now().difference(cloudLastSeen!);
 
-  static SystemState fromString(String value) {
-    return SystemState.values.firstWhere(
-      (e) => e.value == value,
-      orElse: () => SystemState.idle,
+  DeviceState copyWith({TelemetrySource? source, DateTime? updatedAt}) {
+    return DeviceState(
+      source: source ?? this.source,
+      updatedAt: updatedAt ?? this.updatedAt,
+      deviceId: deviceId,
+      firmware: firmware,
+      uptimeMs: uptimeMs,
+      timeSynced: timeSynced,
+      wifiConnected: wifiConnected,
+      wifiRssi: wifiRssi,
+      wifiIp: wifiIp,
+      esp32Host: esp32Host,
+      scaleReady: scaleReady,
+      scaleRawCounts: scaleRawCounts,
+      scaleWeightG: scaleWeightG,
+      scaleCalibrated: scaleCalibrated,
+      scaleValid: scaleValid,
+      scaleFresh: scaleFresh,
+      scaleSampleAgeMs: scaleSampleAgeMs,
+      hopperDistanceCm: hopperDistanceCm,
+      hopperPercent: hopperPercent,
+      hopperValidPings: hopperValidPings,
+      hopperValid: hopperValid,
+      hopperFresh: hopperFresh,
+      hopperCycleAgeMs: hopperCycleAgeMs,
+      reservoirPin: reservoirPin,
+      reservoirRaw: reservoirRaw,
+      reservoirDebounced: reservoirDebounced,
+      reservoirState: reservoirState,
+      pumpOutput: pumpOutput,
+      pumpFirmwareState: pumpFirmwareState,
+      pumpLockout: pumpLockout,
+      pumpFault: pumpFault,
+      augerOutput: augerOutput,
+      augerFirmwareState: augerFirmwareState,
+      augerFault: augerFault,
+      estop: estop,
+      faults: faults,
+      cloudLastSeen: cloudLastSeen,
     );
   }
 }

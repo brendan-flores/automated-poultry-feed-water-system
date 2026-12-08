@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../app/theme/app_theme.dart';
 import '../../core/notifications/notification_service.dart';
 import '../../core/supabase/supabase_client.dart';
@@ -7,7 +8,8 @@ import '../../data/models/app_alert.dart';
 import '../../data/repositories/alert_repository.dart';
 import '../../data/repositories/mock/mock_alert_repository.dart';
 import '../../data/repositories/supabase/supabase_alert_repository.dart';
-import '../home/home_screen.dart';
+import '../../data/models/device_state.dart';
+import '../home/dashboard_controller.dart';
 import '../schedule/schedule_screen.dart';
 
 // Providers
@@ -72,10 +74,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
             ),
             Text(
               'Alerts',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w400,
-              ),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w400),
             ),
           ],
         ),
@@ -85,10 +84,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
             color: AppTheme.primaryContainer,
             borderRadius: BorderRadius.circular(AppTheme.radiusMd),
           ),
-          child: const Icon(
-            Icons.eco,
-            color: AppTheme.onPrimary,
-          ),
+          child: const Icon(Icons.eco, color: AppTheme.onPrimary),
         ),
         actions: [
           Container(
@@ -108,9 +104,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
       body: alertsAsync.when(
         data: (alerts) => _buildContent(context, ref, alerts, unreadCountAsync),
         loading: () => const Center(child: CircularProgressIndicator()),
-        error: (error, stack) => Center(
-          child: Text('Error: $error'),
-        ),
+        error: (error, stack) => Center(child: Text('Error: $error')),
       ),
     );
   }
@@ -122,7 +116,9 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
     AsyncValue<int> unreadCountAsync,
   ) {
     final filteredAlerts = _filterAlerts(alerts);
-    final hasCritical = filteredAlerts.any((a) => a.severity == AlertSeverity.critical);
+    final hasCritical = filteredAlerts.any(
+      (a) => a.severity == AlertSeverity.critical,
+    );
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(AppTheme.spaceMd),
@@ -157,7 +153,9 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
               ),
               Container(
                 height: 40,
-                padding: const EdgeInsets.symmetric(horizontal: AppTheme.spaceMd),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppTheme.spaceMd,
+                ),
                 decoration: BoxDecoration(
                   color: AppTheme.surfaceContainerHigh,
                   borderRadius: BorderRadius.circular(AppTheme.radiusFull),
@@ -254,7 +252,9 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                               'Coop East #02',
                               style: TextStyle(
                                 fontSize: 12,
-                                color: AppTheme.onErrorContainer.withValues(alpha: 0.7),
+                                color: AppTheme.onErrorContainer.withValues(
+                                  alpha: 0.7,
+                                ),
                               ),
                             ),
                           ],
@@ -278,20 +278,29 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
           if (filteredAlerts.isEmpty)
             _buildEmptyState(context)
           else
-            ...filteredAlerts.map((alert) => _buildAlertCard(context, ref, alert)),
+            ...filteredAlerts.map(
+              (alert) => _buildAlertCard(context, ref, alert),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildFilterTab(String label, String value, String selected, VoidCallback onTap) {
+  Widget _buildFilterTab(
+    String label,
+    String value,
+    String selected,
+    VoidCallback onTap,
+  ) {
     final isSelected = selected == value;
     return GestureDetector(
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 8),
         decoration: BoxDecoration(
-          color: isSelected ? AppTheme.surfaceContainerLowest : Colors.transparent,
+          color: isSelected
+              ? AppTheme.surfaceContainerLowest
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(AppTheme.radiusFull),
         ),
         child: Text(
@@ -346,7 +355,9 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                             height: 28,
                             decoration: BoxDecoration(
                               color: _getSeverityIconBg(alert.severity),
-                              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                              borderRadius: BorderRadius.circular(
+                                AppTheme.radiusFull,
+                              ),
                             ),
                             child: Icon(
                               severityIcon,
@@ -424,7 +435,9 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                             ),
                             decoration: BoxDecoration(
                               color: AppTheme.errorContainer,
-                              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                              borderRadius: BorderRadius.circular(
+                                AppTheme.radiusFull,
+                              ),
                             ),
                             child: Row(
                               children: [
@@ -449,14 +462,20 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                           ),
                         Container(
                           height: 36,
-                          padding: const EdgeInsets.symmetric(horizontal: AppTheme.spaceSm),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppTheme.spaceSm,
+                          ),
                           decoration: BoxDecoration(
                             color: AppTheme.surfaceContainer,
-                            borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                            borderRadius: BorderRadius.circular(
+                              AppTheme.radiusFull,
+                            ),
                           ),
                           child: TextButton(
                             onPressed: () {
-                              ref.read(alertRepositoryProvider).markAsRead(alert.id);
+                              ref
+                                  .read(alertRepositoryProvider)
+                                  .markAsRead(alert.id);
                             },
                             style: TextButton.styleFrom(
                               foregroundColor: AppTheme.onSurface,
@@ -478,27 +497,29 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
   }
 
   Widget _buildEmptyState(BuildContext context) {
-    final deviceState = ref.watch(deviceStateProvider).valueOrNull;
+    final deviceState = ref.watch(dashboardStateProvider);
     final schedules = ref.watch(schedulesProvider).valueOrNull ?? [];
 
-    final feedSiloText = deviceState == null
-        ? '--'
-        : (deviceState.hopperPercent != null
-            ? '${deviceState.hopperPercent!.clamp(0, 100).round()}%'
-            : deviceState.hopperStatus.value.toUpperCase());
+    final feedSiloText = deviceState.hopperPercent != null
+        ? '${deviceState.hopperPercent!.clamp(0, 100).round()}%'
+        : (deviceState.hopperValid == false ? 'ERROR' : '--');
 
-    final waterTankText = deviceState == null
-        ? '--'
-        : deviceState.reservoirStatus.value.toUpperCase();
+    final waterTankText = switch (deviceState.reservoirState) {
+      ReservoirState.waterAvailable => 'OK',
+      ReservoirState.reservoirEmpty => 'EMPTY',
+      ReservoirState.unknown => '--',
+    };
 
     final enabledSchedules = schedules.where((s) => s.enabled).toList();
     String nextFeedText = 'None';
     if (enabledSchedules.isNotEmpty) {
       final now = TimeOfDay.now();
       final nowMinutes = now.hour * 60 + now.minute;
-      enabledSchedules.sort((a, b) =>
-          (a.time.hour * 60 + a.time.minute)
-              .compareTo(b.time.hour * 60 + b.time.minute));
+      enabledSchedules.sort(
+        (a, b) => (a.time.hour * 60 + a.time.minute).compareTo(
+          b.time.hour * 60 + b.time.minute,
+        ),
+      );
       final upcoming = enabledSchedules.firstWhere(
         (s) => (s.time.hour * 60 + s.time.minute) >= nowMinutes,
         orElse: () => enabledSchedules.first,
@@ -604,10 +625,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
           const SizedBox(height: 4),
           Text(
             'Your feed hopper, water reservoir, and automated schedules are running smoothly.',
-            style: TextStyle(
-              fontSize: 14,
-              color: AppTheme.onSurfaceVariant,
-            ),
+            style: TextStyle(fontSize: 14, color: AppTheme.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: AppTheme.spaceLg),
@@ -641,11 +659,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                     ),
                   ],
                 ),
-                Container(
-                  width: 1,
-                  height: 32,
-                  color: AppTheme.outlineVariant,
-                ),
+                Container(width: 1, height: 32, color: AppTheme.outlineVariant),
                 Column(
                   children: [
                     Text(
@@ -667,11 +681,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                     ),
                   ],
                 ),
-                Container(
-                  width: 1,
-                  height: 32,
-                  color: AppTheme.outlineVariant,
-                ),
+                Container(width: 1, height: 32, color: AppTheme.outlineVariant),
                 Column(
                   children: [
                     Text(
