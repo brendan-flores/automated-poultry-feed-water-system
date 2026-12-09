@@ -67,7 +67,7 @@ static void wifiDisconnectEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
 // ============================================================================
 enum WaterState : uint8_t {
   WATER_IDLE = 0,            // pump off; reservoir monitored only (no auto control)
-  WATER_REFILLING,           // RESERVED: pump ON via future manual command; timeout/fault logic retained
+  WATER_REFILLING,           // manual refill via 'w' / refill_water: pump ON for PUMP_REFILL_DURATION_MS
   WATER_TANK_EMPTY_LOCKOUT,  // reservoir empty -> pump locked out until water returns
   WATER_PUMP_TIMEOUT_FAULT   // 30 s exceeded -> latched fault, requires 'r' reset
 };
@@ -449,11 +449,12 @@ static void finishHopperCycle(unsigned long now) {
 
 // ============================================================================
 // 8) WATER MONITORING / PUMP SAFETY STATE MACHINE
-//    The pump is MANUAL-ONLY: no code path in this file commands it ON.
+//    The pump is MANUAL-ONLY: no automatic path commands it ON. Manual refill
+//    ('w' bench key or refill_water command) enters WATER_REFILLING for a
+//    bounded PUMP_REFILL_DURATION_MS cycle; the 30 s dry-run timeout and
+//    reservoir-empty shutdown stay armed for every entry.
 //    IDLE -> (reservoir empty) -> TANK_EMPTY_LOCKOUT -> (water returns) -> IDLE
-//    WATER_REFILLING is RESERVED for a future authorized manual pump command;
-//    its dry-run timeout and reservoir-empty protections remain armed so any
-//    future entry inherits them. Nothing enters it in this build.
+//    IDLE -> (manual refill) -> REFILLING -> (5 s done | dry | 30 s fault) -> IDLE/LOCKOUT/FAULT
 // ============================================================================
 static void enterWaterLockout() {
   setPump(false);
@@ -476,15 +477,20 @@ static void updateWaterStateMachine(unsigned long now) {
       break;
 
     case WATER_REFILLING:
-      // Unreachable in this build (no automatic or command path enters it),
-      // but kept so a future manual pump-ON inherits these protections:
-      // reservoir-empty shutdown and the 30 s dry-run timeout.
+      // Manual refill (future/command path enters it via requestWaterRefill).
+      // Highest priority: reservoir ran dry mid-cycle -> immediate lockout.
       if (empty) {
         enterWaterLockout();               // reservoir ran dry while pump was on
       } else if ((now - pumpStartMs) >= PUMP_TIMEOUT_MS) {
+        // Hard 30 s dry-run watchdog ceiling -> latched fault, 'r' to reset.
         setPump(false);
         waterState = WATER_PUMP_TIMEOUT_FAULT;
         Serial.println("[WATER - R385 Pump(P13)] 30 s dry-run safety timeout -> PUMP_TIMEOUT_FAULT (latched; press 'r' to reset)");
+      } else if ((now - pumpStartMs) >= PUMP_REFILL_DURATION_MS) {
+        // Bounded 5 s manual refill cycle complete -> back to monitoring IDLE.
+        setPump(false);
+        waterState = WATER_IDLE;
+        Serial.println("[WATER - R385 Pump(P13)] Manual refill complete -> IDLE");
       }
       break;
 
@@ -672,7 +678,8 @@ static void supabasePushTelemetry(const SystemTelemetry& t, bool quiet) {
 
   const char* systemState;
   if (t.feedState == FEED_DISPENSING) systemState = "feeding";
-  else systemState = "idle";   // pump is manual-only; "refilling" no longer occurs
+  else if (t.waterState == WATER_REFILLING) systemState = "refilling";
+  else systemState = "idle";   // pump is manual-only; no other refill state occurs
 
   JsonDocument doc;
   doc["feed_weight_g"]    = (int)t.bowlGrams;
@@ -745,12 +752,43 @@ static bool requestFeed(char* reason, size_t reasonLen) {
   return true;
 }
 
+// Request a manual water refill. Same guard style as requestFeed(): reject
+// while locked out, faulted, E-stopped, or already refilling; otherwise arm
+// the bounded 5 s refill cycle inside WATER_REFILLING (30 s dry-run ceiling
+// and reservoir-empty shutdown remain armed in the state machine).
+static bool requestWaterRefill(char* reason, size_t reasonLen) {
+  if (estopLatched) {
+    snprintf(reason, reasonLen, "rejected: emergency stop active");
+    return false;
+  }
+  if (waterState == WATER_TANK_EMPTY_LOCKOUT || reservoirIsEmpty()) {
+    snprintf(reason, reasonLen, "rejected: reservoir empty lockout");
+    return false;
+  }
+  if (waterState == WATER_PUMP_TIMEOUT_FAULT) {
+    snprintf(reason, reasonLen, "rejected: pump timeout fault active");
+    return false;
+  }
+  if (waterState == WATER_REFILLING) {
+    snprintf(reason, reasonLen, "rejected: water refill already in progress");
+    return false;
+  }
+  pumpStartMs = millis();
+  waterState  = WATER_REFILLING;
+  setPump(true);
+  Serial.println("[WATER - R385 Pump(P13)] Manual refill started");
+  snprintf(reason, reasonLen, "accepted");
+  return true;
+}
+
 // Execute a command type. Returns true when the command was accepted into the
 // firmware state machine (this is what Supabase "done" means — NOT physical
 // completion of e.g. the auger run). reason is always populated.
 static bool executeCommandType(const char* type, char* reason, size_t reasonLen) {
   if (strcmp(type, "feed_now") == 0) {
     return requestFeed(reason, reasonLen);
+  } else if (strcmp(type, "refill_water") == 0) {
+    return requestWaterRefill(reason, reasonLen);
   } else if (strcmp(type, "emergency_stop") == 0) {
     emergencyStop();
     snprintf(reason, reasonLen, "executed by ESP32");
@@ -764,7 +802,6 @@ static bool executeCommandType(const char* type, char* reason, size_t reasonLen)
     snprintf(reason, reasonLen, "executed by ESP32");
     return true;
   }
-  // Includes "refill_water": intentionally unsupported in this phase.
   snprintf(reason, reasonLen, "unsupported command type");
   return false;
 }
@@ -1712,6 +1749,7 @@ static void handleTelemetry() {
 
 static bool isSupportedLocalCommand(const char* type) {
   return strcmp(type, "feed_now") == 0 ||
+         strcmp(type, "refill_water") == 0 ||
          strcmp(type, "emergency_stop") == 0 ||
          strcmp(type, "reset_faults") == 0 ||
          strcmp(type, "tare_scale") == 0;
@@ -2011,6 +2049,17 @@ static void handleSerialCommands() {
         break;
       }
 
+      case 'w': { // manual water refill — same guard path as cloud/local commands
+        char reason[64];
+        if (requestWaterRefill(reason, sizeof(reason))) {
+          Serial.printf("[CMD] 'w' -> ACCEPTED (%s)\n", reason);
+        } else {
+          Serial.printf("[CMD] 'w' -> REJECTED: %s\n", reason);
+        }
+        printCmdStateLine();
+        break;
+      }
+
       case 't': { // re-tare scale
         const bool ok = tareScale();
         Serial.printf("[CMD] 't' -> %s\n", ok ? "ACCEPTED" : "REJECTED (scale not ready)");
@@ -2041,7 +2090,7 @@ static void handleSerialCommands() {
       case '?':
       case 'h':
         Serial.println("[CMD] '?' -> help:");
-        Serial.println("[HELP] f=feed via SGM37 Auger(P14)  t=tare Feed Bowl HX711(P16/P4)  r=reset fault lockouts  s=EMERGENCY STOP both actuators  d=print diagnostics now  ?=help");
+        Serial.println("[HELP] f=feed via SGM37 Auger(P14)  w=manual water refill via R385 Pump(P13)  t=tare Feed Bowl HX711(P16/P4)  r=reset fault lockouts  s=EMERGENCY STOP both actuators  d=print diagnostics now  ?=help");
         break;
 
       default:
@@ -2085,7 +2134,7 @@ void setup() {
   Serial.println("==============================================");
   Serial.println("subsystems: Main Water Reservoir float (P25, monitor+safety only) | Feed Hopper (HCSR04 P27/P26) | Feed Bowl (BowlHX711 P16/P4)");
   Serial.println("actuators:  R385 Water Pump P13 (MANUAL ONLY - no auto activation) | SGM37 Feed Auger P14 | FLOAT_ACTIVE_STATE=LOW");
-  Serial.println("Commands: f=feed  t=tare  r=reset faults  s=EMERGENCY STOP  d=diagnostics  ?=help");
+  Serial.println("Commands: f=feed  w=water refill  t=tare  r=reset faults  s=EMERGENCY STOP  d=diagnostics  ?=help");
   Serial.printf("[DIAG] Sensor/actuator diagnostics every %lu ms + on-demand 'd'\n", DIAGNOSTICS_PRINT_INTERVAL_MS);
 
   // --- 3 boot blinks = visual confirmation of standalone (non-USB) boot ---

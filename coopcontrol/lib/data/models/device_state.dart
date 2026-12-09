@@ -326,6 +326,32 @@ class DeviceState {
     return true;
   }
 
+  /// Refill Water is allowed when the device is online, no refill is already
+  /// running, the reservoir isn't empty/locked out, and there are no active
+  /// faults or E-stop lockouts. The ESP32 remains authoritative — it re-checks
+  /// E-stop, reservoir-empty lockout, pump timeout fault, and in-progress
+  /// state, and bounds every manual cycle to PUMP_REFILL_DURATION_MS with the
+  /// 30 s PUMP_TIMEOUT_MS dry-run ceiling. UI-level enablement hint only.
+  bool get canRefillWater {
+    if (source == TelemetrySource.none) return false;
+    if (estop == true) return false;
+    if (pumpOutput == true ||
+        pumpFirmwareState == 'WATER_REFILLING' ||
+        pumpFirmwareState == 'REFILLING') {
+      return false;
+    }
+    if (pumpLockout == true ||
+        reservoirState == ReservoirState.reservoirEmpty) {
+      return false;
+    }
+    if (pumpFault == true ||
+        faults.contains('PUMP_TIMEOUT_FAULT') ||
+        faults.isNotEmpty) {
+      return false;
+    }
+    return true;
+  }
+
   /// True when this state is fresh enough to be called "live".
   /// Local telemetry is polled ~1/s, so 5 s covers a few missed cycles;
   /// cloud data uses its own last_seen via [cloudAge].

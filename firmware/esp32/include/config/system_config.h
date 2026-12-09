@@ -31,6 +31,7 @@ constexpr unsigned long FLOAT_DEBOUNCE_MS   = 1500UL;                  // 1500 m
 
 // --- Safety timeouts ---
 constexpr unsigned long PUMP_TIMEOUT_MS = 30000UL;  // 30 s max continuous pump run (dry-run protection)
+constexpr unsigned long PUMP_REFILL_DURATION_MS = 5000UL;  // 5 s bounded manual refill cycle (well below PUMP_TIMEOUT_MS)
 constexpr unsigned long FEED_TIMEOUT_MS = 15000UL;  // 15 s max auger run (empty hopper / jam protection)
 
 // --- User feedback cadence ---

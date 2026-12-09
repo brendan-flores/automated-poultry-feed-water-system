@@ -482,7 +482,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 
   // ------------------------------------------------------------------
-  // E. Water pump (display-only this stage)
+  // E. Water pump (display + manual refill control)
   // ------------------------------------------------------------------
 
   Widget _buildPumpCard(BuildContext context, DeviceState state) {
@@ -522,8 +522,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Manual pump control arrives in a later stage (authenticated). '
-                  'Output is the commanded GPIO latch, not motor confirmation.',
+                  'Refill Water runs a bounded 5 s pump cycle, protected by the '
+                  'reservoir float lockout and a 30 s dry-run cutoff. Output is '
+                  'the commanded GPIO latch, not motor confirmation.',
                   style: TextStyle(
                     fontSize: 11,
                     color: AppTheme.onSurfaceVariant,
@@ -698,7 +699,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 
   // ------------------------------------------------------------------
-  // Action buttons (unchanged command routing; Refill Water removed)
+  // Action buttons (Feed Now, Refill Water, E-stop, Reset, Tare)
   // ------------------------------------------------------------------
 
   Widget _buildActionButtons(
@@ -707,6 +708,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     DeviceState state,
   ) {
     final canFeed = state.canFeed;
+    final canRefill = state.canRefillWater;
 
     return Column(
       children: [
@@ -732,20 +734,55 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           ),
         ),
         const SizedBox(height: AppTheme.spaceSm),
-        // Disabled manual pump placeholder — control arrives in a later stage.
         SizedBox(
           width: double.infinity,
-          child: OutlinedButton.icon(
-            onPressed: null,
-            icon: const Icon(Icons.water_drop, size: 18),
-            label: const Text('Pump Control — coming soon'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: AppTheme.onSurfaceVariant,
-              disabledForegroundColor: AppTheme.onSurfaceVariant,
-              minimumSize: const Size(0, 48),
+          child: ElevatedButton(
+            onPressed: canRefill
+                ? () => _sendCommand(context, ref, CommandType.refillWater)
+                : null,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.secondaryContainer,
+              foregroundColor: AppTheme.onSecondary,
+              minimumSize: const Size(0, 54),
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.water_drop, size: 20),
+                SizedBox(width: 8),
+                Text('Refill Water'),
+              ],
             ),
           ),
         ),
+        if (!canRefill)
+          Container(
+            margin: const EdgeInsets.only(top: AppTheme.spaceSm),
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppTheme.spaceMd,
+              vertical: 10,
+            ),
+            decoration: BoxDecoration(
+              color: AppTheme.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.lock_clock, color: AppTheme.outline, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _refillWaterDisabledReason(state),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: AppTheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         const SizedBox(height: AppTheme.spaceSm),
         Row(
           children: [
@@ -858,6 +895,31 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           ),
       ],
     );
+  }
+
+  /// Human-readable reason Refill Water is disabled, mirroring the
+  /// [DeviceState.canRefillWater] gate. Returns a generic fallback if the
+  /// state changed between build and tap.
+  String _refillWaterDisabledReason(DeviceState state) {
+    if (state.source == TelemetrySource.none) {
+      return 'Refill disabled — device offline';
+    }
+    if (state.estop == true) {
+      return 'Refill disabled — emergency stop active';
+    }
+    if (state.pumpOutput == true ||
+        state.pumpFirmwareState == 'WATER_REFILLING' ||
+        state.pumpFirmwareState == 'REFILLING') {
+      return 'Refill disabled — refill already in progress';
+    }
+    if (state.pumpLockout == true ||
+        state.reservoirState == ReservoirState.reservoirEmpty) {
+      return 'Refill disabled — reservoir empty, pump locked out';
+    }
+    if (state.pumpFault == true || state.faults.isNotEmpty) {
+      return 'Refill disabled — pump fault active, reset required';
+    }
+    return 'Refill disabled — check connection, E-stop, and fault status';
   }
 
   // ------------------------------------------------------------------

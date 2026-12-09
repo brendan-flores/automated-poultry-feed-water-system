@@ -189,7 +189,13 @@ The application must provide a manual water replenishment control when permitted
 
 The ESP32 must retain responsibility for controlling the pump and preventing unsafe operation.
 
-The exact behavior when the trough is already full must be finalized during firmware development.
+Resolved behavior (OD-017):
+
+- A manual refill request (`refill_water` command or the `w` bench shortcut) runs a single bounded pump cycle of `PUMP_REFILL_DURATION_MS` (5000 ms), after which the pump turns OFF and the system returns to `WATER_IDLE`.
+- The command is rejected when the emergency stop is latched, the pump timeout fault is active, a refill is already in progress, or the main reservoir float (`PIN_FLOAT_RESERVOIR`, P25) reports `RESERVOIR_EMPTY` / `WATER_TANK_EMPTY_LOCKOUT`.
+- If the reservoir float reads empty at any point during a refill, the pump is switched OFF immediately and the system enters `WATER_TANK_EMPTY_LOCKOUT` until water returns.
+- `PUMP_TIMEOUT_MS` (30000 ms) remains the hard dry-run safety ceiling: exceeding it latches `WATER_PUMP_TIMEOUT_FAULT` until faults are reset.
+- `emergency_stop` cuts the pump OFF immediately and latches both actuators until `reset_faults`.
 
 ## 3.3 Mobile Application Information Requirements
 
@@ -795,7 +801,7 @@ The following items require confirmation before their implementation details can
 | OD-014 | HC-SR04 feed availability threshold | Requires calibration |
 | OD-015 | Float-switch electrical configuration | Requires hardware verification |
 | OD-016 | Manual feeding behavior and restrictions | Requires detailed definition |
-| OD-017 | Manual water replenishment behavior and restrictions | Requires detailed definition |
+| OD-017 | Manual water replenishment behavior and restrictions | Resolved — see MFR-008: bounded 5 s refill (`PUMP_REFILL_DURATION_MS`), reservoir-float lockout, 30 s dry-run timeout (`PUMP_TIMEOUT_MS`), E-stop cutoff |
 | OD-018 | Notification delivery mechanism | Not specified |
 | OD-019 | System status and error reporting format | Not specified |
 | OD-020 | Firmware recovery behavior after power interruption | Requires design |
