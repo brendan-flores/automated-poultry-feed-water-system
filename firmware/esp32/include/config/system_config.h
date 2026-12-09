@@ -54,6 +54,19 @@ static constexpr unsigned long SUPABASE_SYNC_INTERVAL_MS = 2500UL;
 static constexpr uint16_t HTTP_SERVER_PORT = 80;
 static constexpr uint8_t LOCAL_CMD_CACHE_SIZE = 16;
 
+// --- LAN auto-discovery (UDP broadcast + mDNS) ---
+// UDP port the ESP32 listens on for "COOPCONTROL_DISCOVER" probes and
+// broadcasts "coopcontrol_announce" beacons on. The Flutter app binds an
+// ephemeral socket, sends the probe to 255.255.255.255:UDP_DISCOVERY_PORT,
+// and verifies every candidate via GET /health (device_id match).
+static constexpr uint16_t UDP_DISCOVERY_PORT = 42109;
+// How often the ESP32 broadcasts its announce beacon while Wi-Fi is up.
+static constexpr unsigned long UDP_BEACON_INTERVAL_MS = 5000UL;
+
+// Offline LAN pairing window: after the Serial 'p' command (or physical
+// access), POST /v1/pair accepts a new local API token for this long.
+static constexpr unsigned long PAIRING_WINDOW_MS = 30000UL;
+
 // Telemetry snapshot cadence pushed from loop() to the cloud task (replaceable)
 static constexpr unsigned long TELEMETRY_SNAPSHOT_INTERVAL_MS = 100UL;
 

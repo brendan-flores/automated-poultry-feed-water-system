@@ -33,10 +33,12 @@
 #include <HX711.h>
 #include <math.h>   // isnan()/isfinite() guards for the load cell
 #include <WiFi.h>
+#include <WiFiUDP.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <ESPmDNS.h>
+#include <esp_system.h>
 #include <esp_wifi.h>
 #include <WebServer.h>
 #include <Preferences.h>
@@ -49,6 +51,31 @@
 static void wifiDisconnectEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   (void)event;
   Serial.printf("[NET] Wi-Fi disconnected (reason=%d)\n", info.wifi_sta_disconnected.reason);
+}
+
+// LAN auto-discovery state. wifiGotIpPending is written by the Wi-Fi event
+// task and only sets a flag — all network work (mDNS restart, UDP bind,
+// broadcast) happens on loopTask so the callback stays ISR/task-safe.
+static volatile bool wifiGotIpPending = false;
+static WiFiUDP discoveryUdp;
+static bool discoveryUdpBound = false;
+static unsigned long lastDiscoveryBeaconMs = 0;
+
+// Stage 2: runtime local-API token (NVS-backed), cloud endpoint sync, and
+// the 30 s offline LAN pairing window. activeLocalToken is written by
+// loopTask (pairing/init) and read by the HTTP handler on loopTask and by the
+// cloud task (endpoint sync) — a fixed 65-byte buffer, always NUL-terminated.
+static char          activeLocalToken[65];
+static Preferences   authPrefs;
+static volatile bool deviceEndpointSyncPending = false;  // loopTask/event -> cloud task
+static bool          pairingActive = false;              // loopTask only
+static unsigned long pairingExpiresMs = 0;               // loopTask only
+
+static void wifiGotIpEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  (void)event;
+  (void)info;
+  wifiGotIpPending = true;
+  deviceEndpointSyncPending = true;   // DHCP IP may have changed -> re-sync
 }
 
 // ============================================================================
@@ -335,6 +362,14 @@ static bool sendCommandResult(const char* id, bool executed, const char* reason)
 static void sendJournalAck(const char* id, bool patchOk);
 static bool flushJournalSyncResults();
 static void supabaseTask(void* param);
+static void startMdnsAdvertising();
+static void broadcastDiscoveryAnnounce();
+static void handleUdpDiscovery(unsigned long now);
+static void initLocalAuthToken();
+static void persistLocalToken();
+static void generateLocalTokenHex();
+static bool supabaseSyncDeviceEndpoint();
+static void handlePair();
 static void handleHealth();
 static void handleTelemetry();
 static void handleNotFound();
@@ -1586,13 +1621,60 @@ static void supabaseSyncTick() {
   supabasePollCommands(quiet);
 }
 
+// Push the device endpoint (local_api_token + last_local_ip/port) to the
+// public.devices row via the sync_device_endpoint RPC. Called by the cloud
+// task on boot and whenever deviceEndpointSyncPending is set (GOT_IP,
+// pairing). Returns true when Supabase confirmed the write.
+static bool supabaseSyncDeviceEndpoint() {
+  if (!wifiConnected || !SUPABASE_REST_HOST) return false;
+
+  String url = String("https://") + SUPABASE_REST_HOST +
+               "/rest/v1/rpc/sync_device_endpoint";
+
+  JsonDocument doc;
+  doc["p_device_id"]        = DEVICE_ID;
+  doc["p_local_api_token"]  = activeLocalToken;
+  doc["p_last_local_ip"]    = WiFi.localIP().toString();
+  doc["p_last_local_port"]  = (int)HTTP_SERVER_PORT;
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setTimeout(5000);
+  http.begin(client, url);
+  http.addHeader("apikey", SUPABASE_ANON_KEY);
+  http.addHeader("Content-Type", "application/json");
+
+  int httpCode = http.POST(body);
+  const bool ok = (httpCode == 200);
+  if (ok) {
+    Serial.println("[NET] Device endpoint synced to Supabase");
+  } else {
+    Serial.printf("[NET] sync_device_endpoint HTTP %d\n", httpCode);
+  }
+  http.end();
+  client.stop();
+  return ok;
+}
+
 // Dedicated FreeRTOS task: all cloud I/O lives here so multi-second TLS/HTTP
 // operations can never stall the hardware-control loop.
 static void supabaseTask(void* /*param*/) {
   Serial.println("[NET] Cloud sync task started");
+  bool endpointSyncDone = false;
   for (;;) {
     if (WiFi.status() == WL_CONNECTED && SUPABASE_REST_HOST) {
+      if (!endpointSyncDone || deviceEndpointSyncPending) {
+        deviceEndpointSyncPending = false;
+        endpointSyncDone = supabaseSyncDeviceEndpoint();
+      }
       supabaseSyncTick();
+    } else {
+      endpointSyncDone = false;   // re-sync on next connect
     }
     vTaskDelay(pdMS_TO_TICKS(50));
   }
@@ -1602,30 +1684,230 @@ static void supabaseTask(void* /*param*/) {
 // 11h) LOCAL HTTP SERVER
 // ============================================================================
 
+// ============================================================================
+// 11g3) LOCAL API TOKEN (NVS) & OFFLINE LAN PAIRING
+// ============================================================================
+
+// Generate a fresh 32-char lowercase hex token (16 random bytes) into
+// activeLocalToken. Caller persists via persistLocalToken() when appropriate.
+static void generateLocalTokenHex() {
+  uint8_t rnd[16];
+  esp_fill_random(rnd, sizeof(rnd));
+  for (int i = 0; i < 16; i++) {
+    snprintf(activeLocalToken + (i * 2), 3, "%02x", rnd[i]);
+  }
+  activeLocalToken[32] = '\0';
+}
+
+static void persistLocalToken() {
+  authPrefs.begin("coopauth", false);
+  authPrefs.putString("token", activeLocalToken);
+  authPrefs.end();
+}
+
+// Boot-time token resolution:
+//   1. NVS "coopauth"/"token" wins (survives reflash and re-pairing).
+//   2. Otherwise seed from LOCAL_API_TOKEN when it is a real (non-placeholder)
+//      compile-time token, so existing deployments keep working.
+//   3. Otherwise generate a random 32-hex token — zero-touch provisioning.
+static void initLocalAuthToken() {
+  activeLocalToken[0] = '\0';
+  authPrefs.begin("coopauth", true);
+  String stored = authPrefs.getString("token", "");
+  authPrefs.end();
+  if (stored.length() > 0) {
+    stored.toCharArray(activeLocalToken, sizeof(activeLocalToken));
+    return;
+  }
+
+  if (LOCAL_API_TOKEN[0] != '\0' &&
+      strcmp(LOCAL_API_TOKEN, "change-me-local-device-token") != 0) {
+    strncpy(activeLocalToken, LOCAL_API_TOKEN, sizeof(activeLocalToken) - 1);
+    activeLocalToken[sizeof(activeLocalToken) - 1] = '\0';
+  } else {
+    generateLocalTokenHex();
+  }
+  persistLocalToken();
+}
+
+// True when s is exactly 32 lowercase/uppercase hex chars.
+static bool isHex32Token(const char* s) {
+  if (strlen(s) != 32) return false;
+  for (size_t i = 0; i < 32; i++) {
+    char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+          (c >= 'A' && c <= 'F'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// POST /v1/pair — only reachable while the 30 s pairing window is open
+// (opened by the Serial 'p' command). Deliberately NOT gated by
+// isLocalRequestAuthorized: pairing exists to distribute the token.
+static void handlePair() {
+  if (!pairingActive) {
+    httpServer.send(403, "application/json", "{\"error\":\"pairing_closed\"}");
+    return;
+  }
+
+  String body = httpServer.arg("plain");
+  if (body.length() == 0 && httpServer.client().available() > 0) {
+    while (httpServer.client().available()) {
+      body += (char)httpServer.client().read();
+      if (body.length() > 256) break;
+    }
+  }
+
+  const char* requested = nullptr;
+  if (body.length() > 0) {
+    if (body.length() > 256) {
+      httpServer.send(400, "application/json", "{\"error\":\"payload_too_large\"}");
+      return;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, body)) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_json\"}");
+      return;
+    }
+    requested = doc["token"] | "";
+    if (strlen(requested) > 0 && !isHex32Token(requested)) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_token\"}");
+      return;
+    }
+  }
+
+  if (requested != nullptr && strlen(requested) > 0) {
+    strncpy(activeLocalToken, requested, sizeof(activeLocalToken) - 1);
+    activeLocalToken[sizeof(activeLocalToken) - 1] = '\0';
+  } else {
+    generateLocalTokenHex();
+  }
+
+  persistLocalToken();
+  pairingActive = false;
+  deviceEndpointSyncPending = true;   // push the new token + IP to Supabase
+
+  Serial.println("[AUTH] LAN pairing completed - new local API token issued");
+
+  JsonDocument doc;
+  doc["api_version"] = "v1";
+  doc["paired"]      = true;
+  doc["device_id"]   = DEVICE_ID;
+  doc["token"]       = activeLocalToken;
+  String out;
+  serializeJson(doc, out);
+  httpServer.send(200, "application/json", out);
+}
+
 static bool isLocalRequestAuthorized() {
-  if (LOCAL_API_TOKEN[0] == '\0') {
+  if (activeLocalToken[0] == '\0') {
     if (!localAuthWarningLogged) {
       localAuthWarningLogged = true;
-      Serial.println("[HTTP] WARNING: LOCAL_API_TOKEN is empty - local command endpoints are unauthenticated");
+      Serial.println("[HTTP] WARNING: local API token is empty - local command endpoints are unauthenticated");
     }
     return true;
   }
 
   String token = httpServer.header("X-Device-Token");
   token.trim();
-  if (token.length() != strlen(LOCAL_API_TOKEN)) {
+  const size_t expectedLen = strlen(activeLocalToken);
+  if (token.length() != expectedLen) {
     httpServer.send(401, "application/json", "{\"error\":\"unauthorized\"}");
     return false;
   }
   uint8_t diff = 0;
-  for (size_t i = 0; i < strlen(LOCAL_API_TOKEN); i++) {
-    diff |= (uint8_t)(token[i] ^ LOCAL_API_TOKEN[i]);
+  for (size_t i = 0; i < expectedLen; i++) {
+    diff |= (uint8_t)(token[i] ^ activeLocalToken[i]);
   }
   if (diff != 0) {
     httpServer.send(401, "application/json", "{\"error\":\"unauthorized\"}");
     return false;
   }
   return true;
+}
+
+// ============================================================================
+// 11g2) LAN AUTO-DISCOVERY (mDNS TXT + UDP broadcast probe/beacon)
+// ============================================================================
+
+// (Re)start mDNS advertising cleanly. Called from setup() and from loop()
+// when the GOT_IP event fires so a DHCP IP change re-advertises instantly.
+static void startMdnsAdvertising() {
+  if (mdnsStarted) {
+    MDNS.end();
+    mdnsStarted = false;
+  }
+  if (MDNS.begin("coopcontrol")) {
+    MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
+    MDNS.addServiceTxt("http", "tcp", "device_id", DEVICE_ID);
+    mdnsStarted = true;
+    Serial.println("[mDNS] Advertising http://coopcontrol.local");
+  } else {
+    Serial.println("[mDNS] Failed to advertise coopcontrol.local");
+  }
+}
+
+// Build the JSON announce payload shared by broadcast beacons and unicast
+// replies to discovery probes.
+static void buildAnnouncePayload(char* buf, size_t len) {
+  snprintf(buf, len,
+           "{\"type\":\"coopcontrol_announce\",\"device_id\":\"%s\","
+           "\"ip\":\"%s\",\"port\":%u,\"firmware\":\"%s\"}",
+           DEVICE_ID, WiFi.localIP().toString().c_str(),
+           (unsigned)HTTP_SERVER_PORT, FIRMWARE_VERSION);
+}
+
+static void broadcastDiscoveryAnnounce() {
+  if (WiFi.status() != WL_CONNECTED || !discoveryUdpBound) return;
+  char payload[256];
+  buildAnnouncePayload(payload, sizeof(payload));
+  discoveryUdp.beginPacket("255.255.255.255", UDP_DISCOVERY_PORT);
+  discoveryUdp.write((const uint8_t*)payload, strlen(payload));
+  discoveryUdp.endPacket();
+}
+
+static void replyDiscoveryAnnounce(IPAddress ip, uint16_t port) {
+  char payload[256];
+  buildAnnouncePayload(payload, sizeof(payload));
+  discoveryUdp.beginPacket(ip, port);
+  discoveryUdp.write((const uint8_t*)payload, strlen(payload));
+  discoveryUdp.endPacket();
+}
+
+// Non-blocking UDP discovery service. Listens for "COOPCONTROL_DISCOVER"
+// probes (or any JSON payload containing "discover") and replies directly to
+// the requester; also emits the announce beacon every UDP_BEACON_INTERVAL_MS
+// so apps that missed the probe still learn the current DHCP address.
+static void handleUdpDiscovery(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!discoveryUdpBound) {
+    discoveryUdpBound = discoveryUdp.begin(UDP_DISCOVERY_PORT);
+    if (!discoveryUdpBound) return;
+  }
+
+  int packetSize = discoveryUdp.parsePacket();
+  if (packetSize > 0) {
+    char buf[256];
+    int n = packetSize < (int)sizeof(buf) - 1 ? packetSize : (int)sizeof(buf) - 1;
+    discoveryUdp.read((uint8_t*)buf, n);
+    buf[n] = '\0';
+    IPAddress remoteIp = discoveryUdp.remoteIP();
+    uint16_t remotePort = discoveryUdp.remotePort();
+
+    if (strstr(buf, "COOPCONTROL_DISCOVER") != nullptr ||
+        strstr(buf, "\"discover\"") != nullptr) {
+      Serial.printf("[DISC] Probe from %s:%u\n",
+                    remoteIp.toString().c_str(), remotePort);
+      replyDiscoveryAnnounce(remoteIp, remotePort);
+    }
+  }
+
+  if (now - lastDiscoveryBeaconMs >= UDP_BEACON_INTERVAL_MS) {
+    lastDiscoveryBeaconMs = now;
+    broadcastDiscoveryAnnounce();
+  }
 }
 
 static void handleHealth() {
@@ -1636,7 +1918,7 @@ static void handleHealth() {
   doc["device_id"]    = DEVICE_ID;
   doc["uptime_s"]     = (uint32_t)(millis() / 1000UL);
   doc["firmware"]     = FIRMWARE_VERSION;
-  doc["auth_required"] = (LOCAL_API_TOKEN[0] != '\0');
+  doc["auth_required"] = (activeLocalToken[0] != '\0');
   doc["wifi"]         = (WiFi.status() == WL_CONNECTED) ? "connected" : "disconnected";
   doc["rssi"]         = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
   time_t tnow = time(nullptr);
@@ -2087,10 +2369,17 @@ static void handleSerialCommands() {
         break;
       }
 
+      case 'p': { // open the 30 s offline LAN pairing window
+        pairingActive = true;
+        pairingExpiresMs = millis() + PAIRING_WINDOW_MS;
+        Serial.println("[AUTH] Offline LAN pairing window open for 30 s");
+        break;
+      }
+
       case '?':
       case 'h':
         Serial.println("[CMD] '?' -> help:");
-        Serial.println("[HELP] f=feed via SGM37 Auger(P14)  w=manual water refill via R385 Pump(P13)  t=tare Feed Bowl HX711(P16/P4)  r=reset fault lockouts  s=EMERGENCY STOP both actuators  d=print diagnostics now  ?=help");
+        Serial.println("[HELP] f=feed via SGM37 Auger(P14)  w=manual water refill via R385 Pump(P13)  t=tare Feed Bowl HX711(P16/P4)  r=reset fault lockouts  s=EMERGENCY STOP both actuators  d=print diagnostics now  p=open 30s LAN pairing window  ?=help");
         break;
 
       default:
@@ -2107,6 +2396,7 @@ void setup() {
   memset(localCmdCache, 0, sizeof(localCmdCache));
   localCmdCacheNext = 0;
   WiFi.onEvent(wifiDisconnectEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent(wifiGotIpEvent, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   // --- ABSOLUTE FIRST: force both 12V MOSFET gates LOW (belt-and-braces with
   //     the hardware pull-downs) before any other pin or peripheral is touched.
   pinMode(PIN_AUGER, OUTPUT);
@@ -2144,6 +2434,11 @@ void setup() {
     digitalWrite(PIN_LED, LOW);
     delay(LED_BLINK_MS);
   }
+
+  // --- Stage 2: resolve the local API token (NVS -> compile-time -> random)
+  //     before any HTTP endpoint can be hit, then queue an endpoint sync.
+  initLocalAuthToken();
+  deviceEndpointSyncPending = true;
 
   // --- HX711 load cell ---
   scale.begin(PIN_HX711_DT, PIN_HX711_SCK);
@@ -2191,15 +2486,7 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     wifiConnected = true;
     wifiWasConnected = true;
-    if (!mdnsStarted) {
-      if (MDNS.begin("coopcontrol")) {
-        MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
-        mdnsStarted = true;
-        Serial.println("[mDNS] Advertising http://coopcontrol.local");
-      } else {
-        Serial.println("[mDNS] Failed to advertise coopcontrol.local");
-      }
-    }
+    startMdnsAdvertising();
   }
 
   // --- NTP time sync: configure after Wi-Fi connect so last_seen is ISO-8601 UTC ---
@@ -2234,6 +2521,7 @@ void setup() {
   httpServer.on("/telemetry", HTTP_GET, handleTelemetry);
   httpServer.on("/v1/commands", HTTP_POST, handlePostCommand);
   httpServer.on("/v1/commands", HTTP_GET, handleGetCommand);
+  httpServer.on("/v1/pair", HTTP_POST, handlePair);
   httpServer.onNotFound(handleNotFound);
   const char* headerKeys[] = {"X-Device-Token"};
   httpServer.collectHeaders(headerKeys, 1);
@@ -2306,18 +2594,17 @@ void setup() {
 void loop() {
   const unsigned long now = millis();
 
+  // --- Offline LAN pairing window expiry (30 s, wraparound-safe) ---
+  if (pairingActive && (long)(now - pairingExpiresMs) >= 0) {
+    pairingActive = false;
+    Serial.println("[AUTH] Pairing window expired");
+  }
+
   // --- Step 3: Wi-Fi (non-blocking, never blocks sensors/actuators) ---
   // Track connection state to avoid WiFi.begin() spam and enable quiet mode
   if (WiFi.status() == WL_CONNECTED && !wifiWasConnected) {
     wifiWasConnected = true;
     wifiConnected = true;
-    if (!mdnsStarted) {
-      if (MDNS.begin("coopcontrol")) {
-        MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
-        mdnsStarted = true;
-        Serial.println("[mDNS] Advertising http://coopcontrol.local");
-      }
-    }
     configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
     Serial.printf("[NET] WiFi connected! IP: %s | RSSI: %d dBm\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
@@ -2331,6 +2618,23 @@ void loop() {
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     }
   }
+
+  // --- LAN auto-discovery: GOT_IP event -> restart mDNS, bind UDP, beacon ---
+  // The event callback only sets wifiGotIpPending; all network work runs here
+  // on loopTask so a DHCP IP change re-advertises and re-announces instantly.
+  if (wifiGotIpPending) {
+    wifiGotIpPending = false;
+    if (WiFi.status() == WL_CONNECTED) {
+      startMdnsAdvertising();
+      if (!discoveryUdpBound) {
+        discoveryUdpBound = discoveryUdp.begin(UDP_DISCOVERY_PORT);
+      }
+      lastDiscoveryBeaconMs = now;
+      broadcastDiscoveryAnnounce();
+      Serial.printf("[NET] Got IP: %s\n", WiFi.localIP().toString().c_str());
+    }
+  }
+  handleUdpDiscovery(now);
 
   handleSerialCommands();         // bench-test interface
   processCommandQueue();          // cloud/queued commands -> journaled dispatch
