@@ -1574,7 +1574,8 @@ static bool isLocalRequestAuthorized() {
     return true;
   }
 
-  const String token = httpServer.header("X-Device-Token");
+  String token = httpServer.header("X-Device-Token");
+  token.trim();
   if (token.length() != strlen(LOCAL_API_TOKEN)) {
     httpServer.send(401, "application/json", "{\"error\":\"unauthorized\"}");
     return false;
@@ -1719,18 +1720,25 @@ static bool isSupportedLocalCommand(const char* type) {
 static void handlePostCommand() {
   if (!isLocalRequestAuthorized()) return;
 
-  String body;
-  while (httpServer.client().available()) {
-    body += (char)httpServer.client().read();
-    if (body.length() > 512) {
-      httpServer.send(413, "application/json", "{\"error\":\"payload_too_large\"}");
-      return;
+  String body = httpServer.arg("plain");
+  if (body.length() == 0 && httpServer.client().available() > 0) {
+    while (httpServer.client().available()) {
+      body += (char)httpServer.client().read();
+      if (body.length() > 512) break;
     }
+  }
+  if (body.length() > 512) {
+    Serial.printf("[HTTP] POST /v1/commands payload too large: %u bytes\n",
+                  (unsigned)body.length());
+    httpServer.send(413, "application/json", "{\"error\":\"payload_too_large\"}");
+    return;
   }
 
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, body);
   if (error) {
+    Serial.printf("[HTTP] POST /v1/commands invalid JSON (%s), body length=%u\n",
+                  error.c_str(), (unsigned)body.length());
     httpServer.send(400, "application/json", "{\"error\":\"invalid_json\"}");
     return;
   }
@@ -2178,6 +2186,8 @@ void setup() {
   httpServer.on("/v1/commands", HTTP_POST, handlePostCommand);
   httpServer.on("/v1/commands", HTTP_GET, handleGetCommand);
   httpServer.onNotFound(handleNotFound);
+  const char* headerKeys[] = {"X-Device-Token"};
+  httpServer.collectHeaders(headerKeys, 1);
   httpServer.begin();
   Serial.printf("[HTTP] Local server listening on port %u\n", HTTP_SERVER_PORT);
 
