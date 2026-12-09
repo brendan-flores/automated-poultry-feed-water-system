@@ -36,6 +36,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <ESPmDNS.h>
 #include <esp_wifi.h>
 #include <WebServer.h>
 #include <Preferences.h>
@@ -208,8 +209,6 @@ static const char* SUPABASE_REST_HOST = "tndjxgdbmtxlaqbcjndt.supabase.co";  // 
 // Wi-Fi connection (10 s hard timeout so standalone boot still works offline)
 // volatile: written by loopTask, read by the cloud-sync task
 static volatile bool   wifiConnected       = false;
-static unsigned long wifiConnectStartMs = 0;
-static bool   wifiAttemptStarted  = false;
 
 // ============================================================================
 // 5c) PHASE 1: LOCAL HTTP SERVER, COMMAND QUEUES, NVS JOURNAL, CLOUD TASK
@@ -225,15 +224,32 @@ static WebServer httpServer(HTTP_SERVER_PORT);
 // journaling included — so no unjournaled path remains for estop.
 static volatile bool estopOverflowPending = false;
 static char          estopOverflowId[40];
+static uint8_t       estopOverflowOrigin = 0;
 // Guards the estopOverflowPending/estopOverflowId pair (producer: cloud task,
 // consumer: loopTask). portENTER_CRITICAL is held only for a 40-byte copy.
 static portMUX_TYPE  estopOverflowMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Command ingress message: produced by cloud task / future HTTP handlers,
 // consumed by loopTask dispatcher.
+enum CommandOrigin : uint8_t {
+  CMD_ORIGIN_CLOUD = 0,
+  CMD_ORIGIN_LOCAL = 1,
+  CMD_ORIGIN_SERIAL = 2
+};
+
 struct CommandMsg {
-  char id[40];    // Supabase command UUID ("" for sources without an ID)
-  char type[24];  // "feed_now" | "emergency_stop" | "reset_faults" | "tare_scale" | ...
+  char id[40];
+  char type[24];
+  uint8_t origin;
+};
+
+struct LocalCommandRecord {
+  char     id[40];
+  char     type[24];
+  char     state[16];
+  bool     executed;
+  char     reason[64];
+  uint32_t updatedMs;
 };
 
 // Command result message: produced by loopTask dispatcher, consumed by the
@@ -290,16 +306,29 @@ static const char* JOURNAL_SYNC_STATUS_ID = "__SYNC_STATUS__";
 static JournalEntry commandJournal[JOURNAL_MAX_ENTRIES];
 static bool         journalLoaded  = false;
 static Preferences  journalPrefs;
+static LocalCommandRecord localCmdCache[LOCAL_CMD_CACHE_SIZE];
+static uint8_t      localCmdCacheNext = 0;
+static bool         localAuthWarningLogged = false;
+static bool         mdnsStarted = false;
 
 // Forward declarations used across the Phase-1 sections below
 static bool requestFeed(char* reason, size_t reasonLen);
 static bool executeCommandType(const char* type, char* reason, size_t reasonLen);
+static bool submitCommandToLoop(const char* id, const char* type,
+                                uint8_t origin = CMD_ORIGIN_CLOUD);
 static void processCommandQueue();
 static void loadCommandJournal();
 static bool storeCommandJournal();
 static int  journalFind(const char* id);
 static int  journalAlloc(bool forEstop);
 static void journalMarkAcked(const char* id, bool patchOk);
+static int  localCommandFind(const char* id);
+static void sendLocalJson(int status, const char* state, const char* id,
+                          const char* type, bool executed, const char* reason,
+                          bool duplicate = false);
+static bool isLocalRequestAuthorized();
+static void handlePostCommand();
+static void handleGetCommand();
 static void handleQueuedCommand(const CommandMsg& msg);
 static void emitJournalSyncBatch();
 static bool sendCommandResult(const char* id, bool executed, const char* reason);
@@ -589,23 +618,6 @@ static SystemTelemetry buildTelemetry() {
 }
 
 // ============================================================================
-// 11b) WI-FI CONNECTION (10 s hard timeout, non-blocking reconnect)
-// ============================================================================
-
-static const char* extractHost(const char* url) {
-  static char host[128];
-  const char* p = strstr(url, "://");
-  if (p) p += 3;
-  else p = url;
-  const char* slash = strchr(p, '/');
-  size_t len = slash ? (size_t)(slash - p) : strlen(p);
-  if (len >= sizeof(host)) len = sizeof(host) - 1;
-  memcpy(host, p, len);
-  host[len] = '\0';
-  return host;
-}
-
-// ============================================================================
 // 11c) SUPABASE REST: PUSH TELEMETRY
 // ============================================================================
 
@@ -892,6 +904,49 @@ static void journalMarkAcked(const char* id, bool patchOk) {
   }
 }
 
+static int localCommandFind(const char* id) {
+  if (!id || id[0] == '\0') return -1;
+  for (uint8_t i = 0; i < LOCAL_CMD_CACHE_SIZE; i++) {
+    if (localCmdCache[i].id[0] != '\0' &&
+        strcmp(localCmdCache[i].id, id) == 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static LocalCommandRecord& localCommandSlot(const char* id) {
+  int found = localCommandFind(id);
+  if (found >= 0) return localCmdCache[found];
+  LocalCommandRecord& slot = localCmdCache[localCmdCacheNext];
+  localCmdCacheNext = (localCmdCacheNext + 1) % LOCAL_CMD_CACHE_SIZE;
+  memset(&slot, 0, sizeof(slot));
+  strncpy(slot.id, id, sizeof(slot.id) - 1);
+  return slot;
+}
+
+static void sendLocalJson(int status, const char* state, const char* id,
+                          const char* type, bool executed, const char* reason,
+                          bool duplicate) {
+  JsonDocument doc;
+  doc["api_version"] = "v1";
+  if (state && strcmp(state, "queued") == 0) {
+    doc["state"] = "accepted";
+    doc["executed"] = false;
+    doc["reason"] = "queued";
+  } else {
+    doc["state"] = state ? state : "uncertain";
+    doc["executed"] = executed;
+    doc["reason"] = reason ? reason : "";
+  }
+  doc["id"] = id ? id : "";
+  doc["type"] = type ? type : "";
+  if (duplicate) doc["duplicate"] = true;
+  String out;
+  serializeJson(doc, out);
+  httpServer.send(status, "application/json", out);
+}
+
 // ============================================================================
 // 11f) COMMAND DISPATCHER (loopTask only) + RESULT REPORTING
 // ============================================================================
@@ -952,6 +1007,30 @@ static bool sendCommandResult(const char* id, bool executed, const char* reason)
 // execute -> journal RESULT_PENDING_ACK -> report. At-most-once for actuating
 // commands; the entry only becomes evictable after Supabase acknowledges.
 static void handleQueuedCommand(const CommandMsg& msg) {
+  if (msg.origin == CMD_ORIGIN_LOCAL) {
+    if (localCommandFind(msg.id) >= 0) {
+      Serial.printf("[LOCAL CMD] Duplicate id=%s -> cached outcome (not re-executed)\n", msg.id);
+      return;
+    }
+    LocalCommandRecord& record = localCommandSlot(msg.id);
+    strncpy(record.type, msg.type, sizeof(record.type) - 1);
+    record.state[0] = '\0';
+    record.executed = false;
+    record.reason[0] = '\0';
+    record.updatedMs = millis();
+    strncpy(record.state, "accepted", sizeof(record.state) - 1);
+
+    char reason[64];
+    bool executed = executeCommandType(msg.type, reason, sizeof(reason));
+    strncpy(record.state, executed ? "executed" : "rejected", sizeof(record.state) - 1);
+    record.executed = executed;
+    strncpy(record.reason, reason, sizeof(record.reason) - 1);
+    record.updatedMs = millis();
+    Serial.printf("[LOCAL CMD] %s id=%s -> %s (%s)\n", msg.type, msg.id,
+                  record.state, record.reason);
+    return;
+  }
+
   // Control message (not a hardware command, never journaled): emit one
   // bounded batch of unacknowledged journal results + status sentinel.
   if (strcmp(msg.type, "journal_sync") == 0) {
@@ -1076,6 +1155,7 @@ static void processCommandQueue() {
     portEXIT_CRITICAL(&estopOverflowMux);
     memset(msg.type, 0, sizeof(msg.type));
     strncpy(msg.type, "emergency_stop", sizeof(msg.type) - 1);
+    msg.origin = estopOverflowOrigin;
     handleQueuedCommand(msg);
   }
   if (ackQueue) {
@@ -1101,11 +1181,12 @@ static void processCommandQueue() {
 // overflow slot — still journaled via handleQueuedCommand — so the physical
 // stop is never silently lost and never bypasses tracking. Returns true when
 // a CommandResult will be produced (estop always does).
-static bool submitCommandToLoop(const char* id, const char* type) {
+static bool submitCommandToLoop(const char* id, const char* type, uint8_t origin) {
   CommandMsg m;
   memset(&m, 0, sizeof(m));
   strncpy(m.id, id ? id : "", sizeof(m.id) - 1);
   strncpy(m.type, type ? type : "", sizeof(m.type) - 1);
+  m.origin = origin;
 
   const bool isEstop = (strcmp(type, "emergency_stop") == 0);
 
@@ -1118,6 +1199,7 @@ static bool submitCommandToLoop(const char* id, const char* type) {
     portENTER_CRITICAL(&estopOverflowMux);
     strncpy(estopOverflowId, m.id, sizeof(estopOverflowId) - 1);
     estopOverflowId[sizeof(estopOverflowId) - 1] = '\0';
+    estopOverflowOrigin = origin;
     estopOverflowPending = true;
     portEXIT_CRITICAL(&estopOverflowMux);
     Serial.printf("[NET] estopQueue full - estop %s parked in overflow slot\n", id);
@@ -1480,8 +1562,33 @@ static void supabaseTask(void* /*param*/) {
 }
 
 // ============================================================================
-// 11h) LOCAL HTTP SERVER (Phase 1: GET /health only)
+// 11h) LOCAL HTTP SERVER
 // ============================================================================
+
+static bool isLocalRequestAuthorized() {
+  if (LOCAL_API_TOKEN[0] == '\0') {
+    if (!localAuthWarningLogged) {
+      localAuthWarningLogged = true;
+      Serial.println("[HTTP] WARNING: LOCAL_API_TOKEN is empty - local command endpoints are unauthenticated");
+    }
+    return true;
+  }
+
+  const String token = httpServer.header("X-Device-Token");
+  if (token.length() != strlen(LOCAL_API_TOKEN)) {
+    httpServer.send(401, "application/json", "{\"error\":\"unauthorized\"}");
+    return false;
+  }
+  uint8_t diff = 0;
+  for (size_t i = 0; i < strlen(LOCAL_API_TOKEN); i++) {
+    diff |= (uint8_t)(token[i] ^ LOCAL_API_TOKEN[i]);
+  }
+  if (diff != 0) {
+    httpServer.send(401, "application/json", "{\"error\":\"unauthorized\"}");
+    return false;
+  }
+  return true;
+}
 
 static void handleHealth() {
   // Unauthenticated liveness endpoint: identity + uptime + coarse status only.
@@ -1491,6 +1598,7 @@ static void handleHealth() {
   doc["device_id"]    = DEVICE_ID;
   doc["uptime_s"]     = (uint32_t)(millis() / 1000UL);
   doc["firmware"]     = FIRMWARE_VERSION;
+  doc["auth_required"] = (LOCAL_API_TOKEN[0] != '\0');
   doc["wifi"]         = (WiFi.status() == WL_CONNECTED) ? "connected" : "disconnected";
   doc["rssi"]         = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
   time_t tnow = time(nullptr);
@@ -1511,6 +1619,8 @@ static void handleNotFound() {
 // performs NO GPIO writes, NO sensor acquisitions (no pulseIn, no HX711 reads),
 // and NO blocking work: it serializes the most recent cached snapshot only.
 static void handleTelemetry() {
+  if (!isLocalRequestAuthorized()) return;
+
   const unsigned long now = millis();
   const bool wifiUp = (WiFi.status() == WL_CONNECTED);
 
@@ -1597,6 +1707,86 @@ static void handleTelemetry() {
   String out;
   serializeJson(doc, out);
   httpServer.send(200, "application/json", out);
+}
+
+static bool isSupportedLocalCommand(const char* type) {
+  return strcmp(type, "feed_now") == 0 ||
+         strcmp(type, "emergency_stop") == 0 ||
+         strcmp(type, "reset_faults") == 0 ||
+         strcmp(type, "tare_scale") == 0;
+}
+
+static void handlePostCommand() {
+  if (!isLocalRequestAuthorized()) return;
+
+  String body;
+  while (httpServer.client().available()) {
+    body += (char)httpServer.client().read();
+    if (body.length() > 512) {
+      httpServer.send(413, "application/json", "{\"error\":\"payload_too_large\"}");
+      return;
+    }
+  }
+
+  JsonDocument doc;
+  DeserializationError error = deserializeJson(doc, body);
+  if (error) {
+    httpServer.send(400, "application/json", "{\"error\":\"invalid_json\"}");
+    return;
+  }
+  const char* id = doc["id"] | "";
+  const char* type = doc["type"] | "";
+  if (strlen(id) == 0 || strlen(id) > 39) {
+    httpServer.send(400, "application/json", "{\"error\":\"invalid_id\"}");
+    return;
+  }
+  if (!isSupportedLocalCommand(type)) {
+    httpServer.send(422, "application/json", "{\"error\":\"unsupported_command\"}");
+    return;
+  }
+
+  int found = localCommandFind(id);
+  if (found >= 0) {
+    LocalCommandRecord& record = localCmdCache[found];
+    sendLocalJson(200, record.state, record.id, record.type,
+                  record.executed, record.reason, true);
+    return;
+  }
+
+  if (!submitCommandToLoop(id, type, CMD_ORIGIN_LOCAL)) {
+    httpServer.send(503, "application/json", "{\"error\":\"queue_full\"}");
+    return;
+  }
+  processCommandQueue();
+
+  found = localCommandFind(id);
+  if (found >= 0) {
+    LocalCommandRecord& record = localCmdCache[found];
+    if (strcmp(record.state, "executed") == 0 || strcmp(record.state, "rejected") == 0) {
+      sendLocalJson(200, record.state, record.id, record.type,
+                    record.executed, record.reason, false);
+      return;
+    }
+  }
+  sendLocalJson(202, "queued", id, type, false, "queued", false);
+}
+
+static void handleGetCommand() {
+  if (!isLocalRequestAuthorized()) return;
+
+  const String id = httpServer.arg("id");
+  if (id.length() == 0 || id.length() > 39) {
+    httpServer.send(400, "application/json", "{\"error\":\"invalid_id\"}");
+    return;
+  }
+  const int found = localCommandFind(id.c_str());
+  if (found < 0) {
+    httpServer.send(404, "application/json", "{\"error\":\"unknown_or_rebooted\",\"state\":\"uncertain\"}");
+    return;
+  }
+  LocalCommandRecord& record = localCmdCache[found];
+  sendLocalJson(200, record.state, record.id, record.type,
+                record.executed, record.reason, false);
 }
 
 // ============================================================================
@@ -1857,6 +2047,8 @@ static void handleSerialCommands() {
 // 15) setup() / loop()
 // ============================================================================
 void setup() {
+  memset(localCmdCache, 0, sizeof(localCmdCache));
+  localCmdCacheNext = 0;
   WiFi.onEvent(wifiDisconnectEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   // --- ABSOLUTE FIRST: force both 12V MOSFET gates LOW (belt-and-braces with
   //     the hardware pull-downs) before any other pin or peripheral is touched.
@@ -1942,6 +2134,15 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     wifiConnected = true;
     wifiWasConnected = true;
+    if (!mdnsStarted) {
+      if (MDNS.begin("coopcontrol")) {
+        MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
+        mdnsStarted = true;
+        Serial.println("[mDNS] Advertising http://coopcontrol.local");
+      } else {
+        Serial.println("[mDNS] Failed to advertise coopcontrol.local");
+      }
+    }
   }
 
   // --- NTP time sync: configure after Wi-Fi connect so last_seen is ISO-8601 UTC ---
@@ -1974,6 +2175,8 @@ void setup() {
   // Local HTTP server is independent of queues/tasks — /health always available.
   httpServer.on("/health", HTTP_GET, handleHealth);
   httpServer.on("/telemetry", HTTP_GET, handleTelemetry);
+  httpServer.on("/v1/commands", HTTP_POST, handlePostCommand);
+  httpServer.on("/v1/commands", HTTP_GET, handleGetCommand);
   httpServer.onNotFound(handleNotFound);
   httpServer.begin();
   Serial.printf("[HTTP] Local server listening on port %u\n", HTTP_SERVER_PORT);
@@ -2049,6 +2252,13 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED && !wifiWasConnected) {
     wifiWasConnected = true;
     wifiConnected = true;
+    if (!mdnsStarted) {
+      if (MDNS.begin("coopcontrol")) {
+        MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
+        mdnsStarted = true;
+        Serial.println("[mDNS] Advertising http://coopcontrol.local");
+      }
+    }
     configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
     Serial.printf("[NET] WiFi connected! IP: %s | RSSI: %d dBm\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());

@@ -51,6 +51,11 @@ static constexpr unsigned long SUPABASE_SYNC_INTERVAL_MS = 2500UL;
 
 // Local HTTP server (built-in WebServer; handlers must stay short/non-blocking)
 static constexpr uint16_t HTTP_SERVER_PORT = 80;
+static constexpr uint8_t LOCAL_CMD_CACHE_SIZE = 16;
+
+#ifndef LOCAL_API_TOKEN
+#define LOCAL_API_TOKEN ""
+#endif
 
 // Telemetry snapshot cadence pushed from loop() to the cloud task (replaceable)
 static constexpr unsigned long TELEMETRY_SNAPSHOT_INTERVAL_MS = 100UL;

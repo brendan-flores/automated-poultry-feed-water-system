@@ -15,4 +15,7 @@
 // Unique device identifier (UUID, must match the devices table row)
 #define DEVICE_ID "00000000-0000-0000-0000-000000000000"
 
+// Device-scoped bearer token for local Wi-Fi command endpoints.
+#define LOCAL_API_TOKEN "change-me-local-device-token"
+
 #endif // SECRETS_EXAMPLE_H
