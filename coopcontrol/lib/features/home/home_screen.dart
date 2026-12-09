@@ -845,7 +845,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Feed disabled — check connection, E-stop, faults, and hopper status',
+                    'Feed disabled — check connection, E-stop, and fault status',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w500,

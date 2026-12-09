@@ -236,7 +236,9 @@ class DeviceState {
       augerFirmwareState: t.auger.firmwareState,
       augerFault: t.auger.fault,
       estop: t.safety.estop,
-      faults: t.safety.faults.where((f) => f != 'RESERVOIR_LOCKOUT').toList(),
+      faults: t.safety.faults
+          .where((f) => f != 'RESERVOIR_LOCKOUT' && f != 'none')
+          .toList(),
     );
   }
 
@@ -311,16 +313,16 @@ class DeviceState {
     reservoirState: ReservoirState.unknown,
   );
 
-  /// Feed Now is allowed when we have a live-ish state, no E-stop, the auger
-  /// isn't already dispensing, the hopper isn't reported empty, and no sensor
-  /// is in a known error state. The ESP32 remains authoritative — this is a
-  /// UI-level enablement hint only.
+  /// Feed Now is allowed when the device is online, the auger isn't already
+  /// dispensing, and there are no active faults or E-stop lockouts. The HX711
+  /// bowl scale does not need to be calibrated or ready — the firmware's
+  /// FEED_TIMEOUT_MS cutoff protects bench feed cycles. The ESP32 remains
+  /// authoritative — this is a UI-level enablement hint only.
   bool get canFeed {
     if (source == TelemetrySource.none) return false;
     if (estop == true) return false;
     if (augerOutput == true || augerFirmwareState == 'DISPENSING') return false;
-    if (hopperPercent != null && hopperPercent! <= 0) return false;
-    if (hopperValid == false) return false;
+    if (faults.isNotEmpty) return false;
     return true;
   }
 
