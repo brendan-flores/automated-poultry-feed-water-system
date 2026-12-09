@@ -40,6 +40,7 @@
 #include <WebServer.h>
 #include <Preferences.h>
 
+#include "nvs_guard.h"
 #include "config/board_pins.h"
 #include "config/system_config.h"
 
@@ -775,13 +776,40 @@ static bool storeCommandJournal() {
 
 static void loadCommandJournal() {
   memset(commandJournal, 0, sizeof(commandJournal));
-  journalPrefs.begin("coopcmd", false);
+  journalLoaded = false;
+
+  // Default-NVS startup guard: when boot-time nvs_flash_init() failed, the
+  // journal namespace cannot be trusted — do NOT read or write it. Leaving
+  // journalLoaded=false makes storeCommandJournal() fail closed: ordinary
+  // journaled commands are rejected, while estop still runs and reports an
+  // honest "not durably recorded" outcome.
+  NvsGuardStatus nvsGuard;
+  nvsGuardGetStatus(&nvsGuard);
+  if (nvsGuard.initFailed) {
+    Serial.printf("[JOURNAL] FAULT: default NVS init failed (err=0x%04x, count=%lu, eraseBlocked=%d) - journal DISABLED, storage untouched\n",
+                  (unsigned)nvsGuard.initError, (unsigned long)nvsGuard.initErrorCount,
+                  (int)nvsGuard.eraseBlocked);
+    return;
+  }
+
+  // begin() itself is fallible (NVS open/commit path): a false return is a
+  // storage error, NOT an empty journal — keep the two distinguishable.
+  if (!journalPrefs.begin("coopcmd", false)) {
+    Serial.println("[JOURNAL] FAULT: Preferences.begin(\"coopcmd\") failed - journal DISABLED (storage error, not an empty journal)");
+    return;
+  }
+
   size_t bytes = journalPrefs.getBytesLength("journal");
   if (bytes == sizeof(commandJournal)) {
     journalPrefs.getBytes("journal", commandJournal, sizeof(commandJournal));
+    Serial.println("[JOURNAL] Loaded command records");
   } else if (bytes > 0) {
     // Partial/corrupt blob: discard rather than trust half-written state.
     Serial.printf("[JOURNAL] Corrupt journal blob (%u bytes) - starting empty\n", (unsigned)bytes);
+  } else {
+    // bytes == 0 after a SUCCESSFUL begin(): the key is genuinely absent
+    // (first boot or erased namespace) — distinct from any storage error.
+    Serial.println("[JOURNAL] No stored journal key - starting empty (healthy NVS)");
   }
   // inFlight is RAM-only reconciliation state — always clear on boot so a
   // mid-sync crash cannot wedge entries in the emitted-but-unacked state.
@@ -805,7 +833,6 @@ static void loadCommandJournal() {
   }
   if (fixed) storeCommandJournal();
   journalLoaded = true;
-  Serial.println("[JOURNAL] Loaded command records");
 }
 
 static int journalFind(const char* id) {
@@ -982,10 +1009,17 @@ static void handleQueuedCommand(const CommandMsg& msg) {
         emergencyStop();
         e.state = JOURNAL_RESULT_PENDING_ACK;
         e.executed = 1;
-        strncpy(e.reason, "executed; journal persistence failure - not durably recorded",
+        // Report honestly: distinguish "journal never loaded" (NVS guard /
+        // begin failure) from a mid-session write failure. Neither claims
+        // durable persistence.
+        strncpy(e.reason,
+                journalLoaded
+                    ? "executed; journal persistence failure - not durably recorded"
+                    : "executed; journal unavailable (NVS fault) - not durably recorded",
                 sizeof(e.reason) - 1);
         sendCommandResult(e.id, true, e.reason);
-        Serial.printf("[CMD] ESTOP %s executed; NVS persistence failed\n", msg.id);
+        Serial.printf("[CMD] ESTOP %s executed; %s\n", msg.id,
+                      journalLoaded ? "NVS persistence failed" : "journal unavailable (NVS fault)");
         return;
       }
       memset(&e, 0, sizeof(e));   // drop the unpersisted record entirely
@@ -1006,6 +1040,14 @@ static void handleQueuedCommand(const CommandMsg& msg) {
   } else {
     // Sources without a durable ID execute without journaling. Actuating
     // commands should always carry an ID (Phase 2 local HTTP will supply one).
+    // When the journal could not be loaded (NVS guard / begin failure) the
+    // dedup store cannot be trusted: refuse ordinary unjournaled commands
+    // rather than actuating without any record. emergency_stop is exempt —
+    // safety always wins, and its outcome is still reported/logged.
+    if (!journalLoaded && !isEstop) {
+      Serial.printf("[CMD] Journal unavailable - rejected unjournaled %s (not executed)\n", msg.type);
+      return;
+    }
     executed = executeCommandType(msg.type, reason, sizeof(reason));
     Serial.printf("[CMD] Unjournaled %s -> %s (%s)\n", msg.type,
                   executed ? "done" : "failed", reason);
