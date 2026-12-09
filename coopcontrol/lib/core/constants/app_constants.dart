@@ -22,6 +22,7 @@ class AppConstants {
   static const String supabaseUrlKey = 'SUPABASE_URL';
   static const String supabaseAnonKeyKey = 'SUPABASE_ANON_KEY';
   static const String deviceIdKey = 'DEVICE_ID';
+  static const String localApiTokenKey = 'LOCAL_API_TOKEN';
 
   AppConstants._();
 }

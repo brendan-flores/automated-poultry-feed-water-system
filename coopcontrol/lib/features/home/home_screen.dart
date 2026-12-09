@@ -10,6 +10,7 @@ import '../../core/networking/esp32_settings.dart';
 import '../../core/supabase/supabase_client.dart';
 import '../../data/models/device_command.dart';
 import '../../data/models/device_state.dart';
+import '../../data/repositories/local_first_command_repository.dart';
 import '../../data/repositories/command_repository.dart';
 import '../../data/repositories/mock/mock_command_repository.dart';
 import '../../data/repositories/supabase/supabase_command_repository.dart';
@@ -19,15 +20,25 @@ import '../auth/auth_screen.dart';
 final commandRepositoryProvider = Provider<CommandRepository>((ref) {
   final supabase = SupabaseClient.client;
   final deviceId = SupabaseClient.deviceId;
+  final CommandRepository fallback;
   if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
     final repo = SupabaseCommandRepository(
       client: supabase.client,
       deviceId: deviceId,
     );
-    ref.onDispose(repo.dispose);
-    return repo;
+    fallback = repo;
+  } else {
+    fallback = MockCommandRepository();
   }
-  final repo = MockCommandRepository();
+
+  final localCtrl = ref.watch(localTelemetryProvider.notifier);
+  final repo = LocalFirstCommandRepository(
+    esp32Client: ref.watch(esp32ClientProvider),
+    telemetryRepository: localCtrl.telemetryRepository,
+    fallback: fallback,
+    localTelemetryProvider: () =>
+        ref.read(localTelemetryProvider).valueOrNull,
+  );
   ref.onDispose(repo.dispose);
   return repo;
 });
@@ -882,9 +893,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
-      SnackBar(
-        content: Text('Sending ${type.value} — awaiting ESP32 confirmation...'),
-      ),
+      SnackBar(content: Text('Sending ${type.value} — awaiting confirmation...')),
     );
 
     try {
@@ -897,30 +906,62 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         ),
       );
 
-      final updated = await repo.commandStream
-          .firstWhere(
-            (cmd) => cmd.id == sent.id && cmd.status != CommandStatus.pending,
-          )
-          .timeout(const Duration(seconds: 15));
+      if (!context.mounted) return;
+      messenger.hideCurrentSnackBar();
+      final result = sent.isTerminal
+          ? sent
+          : await repo.commandStream
+              .firstWhere(
+                (cmd) =>
+                    cmd.id == sent.id &&
+                    cmd.status != CommandStatus.pending,
+              )
+              .timeout(const Duration(seconds: 15));
 
       if (!context.mounted) return;
       messenger.hideCurrentSnackBar();
-      final detail = (updated.reason != null && updated.reason!.isNotEmpty)
-          ? ' (${updated.reason})'
+      final detail = (result.reason != null && result.reason!.isNotEmpty)
+          ? ' (${result.reason})'
           : '';
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('${type.value}: ${updated.status.value}$detail'),
+      final (message, background) = switch (result.status) {
+        CommandStatus.executed => (
+          '${type.value}: executed$detail',
+          AppTheme.primary,
         ),
+        CommandStatus.accepted => (
+          '${type.value}: queued on device$detail',
+          AppTheme.secondary,
+        ),
+        CommandStatus.rejected => (
+          '${type.value}: rejected$detail',
+          AppTheme.error,
+        ),
+        CommandStatus.uncertain => (
+          '${type.value}: outcome uncertain — verify live telemetry before retrying',
+          AppTheme.error,
+        ),
+        CommandStatus.done => (
+          '${type.value}: done$detail',
+          AppTheme.primary,
+        ),
+        CommandStatus.failed => (
+          '${type.value}: failed$detail',
+          AppTheme.error,
+        ),
+        CommandStatus.pending => (
+          '${type.value}: submitted — waiting for device response',
+          AppTheme.secondary,
+        ),
+      };
+      messenger.showSnackBar(
+        SnackBar(content: Text(message), backgroundColor: background),
       );
     } on TimeoutException {
       if (!context.mounted) return;
       messenger.hideCurrentSnackBar();
       messenger.showSnackBar(
         SnackBar(
-          content: Text(
-            '${type.value} submitted — waiting for device response',
-          ),
+          content: Text('${type.value} submitted — waiting for device response'),
         ),
       );
     } catch (e) {
@@ -1096,6 +1137,7 @@ class _Esp32SettingsDialog extends ConsumerStatefulWidget {
 class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
   final _hostController = TextEditingController();
   final _portController = TextEditingController();
+  final _tokenController = TextEditingController();
   String? _error;
 
   @override
@@ -1105,9 +1147,11 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
     if (settings != null) {
       _hostController.text = settings.host;
       _portController.text = '${settings.port}';
+      _tokenController.text = settings.token;
     } else {
       _hostController.text = Esp32Settings.configuredDefaultHost;
       _portController.text = '${Esp32Settings.configuredDefaultPort}';
+      _tokenController.text = '';
     }
   }
 
@@ -1115,6 +1159,7 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
   void dispose() {
     _hostController.dispose();
     _portController.dispose();
+    _tokenController.dispose();
     super.dispose();
   }
 
@@ -1132,7 +1177,11 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
     try {
       await ref
           .read(esp32SettingsProvider.notifier)
-          .update(host: host, port: port);
+          .update(
+            host: host,
+            port: port,
+            token: _tokenController.text,
+          );
       if (mounted) Navigator.pop(context);
     } catch (e) {
       setState(() => _error = '$e');
@@ -1170,6 +1219,18 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
               border: OutlineInputBorder(),
             ),
             keyboardType: TextInputType.number,
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _tokenController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Device Token',
+              hintText: 'LOCAL_API_TOKEN from secrets.h',
+              helperText:
+                  'Use coopcontrol.local or your ESP32 LAN IP for Host.',
+              border: OutlineInputBorder(),
+            ),
           ),
           if (_error != null)
             Padding(

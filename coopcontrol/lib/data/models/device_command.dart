@@ -15,6 +15,8 @@ class DeviceCommand {
     required this.createdAt,
   });
 
+  bool get isTerminal => CommandStatus.terminal.contains(status);
+
   factory DeviceCommand.fromJson(Map<String, dynamic> json) {
     return DeviceCommand(
       id: json['id'] as String,
@@ -74,8 +76,19 @@ enum CommandStatus {
   pending('pending'),
   accepted('accepted'),
   rejected('rejected'),
+  executed('executed'),
+  uncertain('uncertain'),
   done('done'),
   failed('failed');
+
+  static const Set<CommandStatus> terminal = {
+    accepted,
+    rejected,
+    executed,
+    uncertain,
+    done,
+    failed,
+  };
 
   final String value;
   const CommandStatus(this.value);

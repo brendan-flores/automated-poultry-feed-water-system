@@ -44,6 +44,7 @@ final esp32ClientProvider = Provider<Esp32Client?>((ref) {
   return Esp32Client(
     host: settings.host,
     port: settings.port,
+    token: settings.token,
     expectedDeviceId: expectedId.isNotEmpty ? expectedId : null,
   );
 });
@@ -62,6 +63,8 @@ class LocalTelemetryController extends StateNotifier<AsyncValue<DeviceState?>> {
 
   Esp32TelemetryRepository? _repo;
   DeviceState? _lastLocal;
+
+  Esp32TelemetryRepository? get telemetryRepository => _repo;
   String? _error;
   bool _active = false;
   bool _deviceIdAdopted = false;

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import '../../data/models/device_command.dart';
 import '../../data/models/esp32_telemetry.dart';
 
 /// Errors raised by [Esp32Client].
@@ -33,9 +35,10 @@ class Esp32Health {
 /// Thin HTTP client for the ESP32 local server (GET /health, GET /telemetry).
 /// Stateless — the polling repository owns timing/lifecycle.
 class Esp32Client {
-  final String host; // e.g. "10.72.70.120" or "esp32.local"
+  final String host; // e.g. "10.72.70.120" or "coopcontrol.local"
   final int port;
   final Duration timeout;
+  final String token;
 
   /// Optional expected device_id. When set, responses whose device_id does not
   /// match are rejected so a stale DHCP address can't silently show another
@@ -47,11 +50,20 @@ class Esp32Client {
     required this.host,
     this.port = 80,
     this.timeout = const Duration(seconds: 3),
+    this.token = '',
     this.expectedDeviceId,
   });
 
-  Uri _uri(String path) =>
-      Uri(scheme: 'http', host: host, port: port, path: path);
+  Uri _uri(String path, [Map<String, String>? query]) => Uri(
+    scheme: 'http',
+    host: host,
+    port: port,
+    path: path,
+    queryParameters: query,
+  );
+
+  Map<String, String> get _authHeaders =>
+      token.isEmpty ? const {} : {'X-Device-Token': token};
 
   /// GET /health — connectivity + identity check.
   Future<Esp32Health> getHealth() async {
@@ -77,7 +89,7 @@ class Esp32Client {
   /// GET /telemetry — full hardware snapshot.
   Future<Esp32Telemetry> getTelemetry() async {
     final res = await http
-        .get(_uri('/telemetry'))
+        .get(_uri('/telemetry'), headers: _authHeaders)
         .timeout(timeout)
         .onError(
           (e, _) => throw Esp32Exception('telemetry request failed: $e'),
@@ -89,6 +101,101 @@ class Esp32Client {
     final json = _decode(res.body);
     _verifyDevice(json['device_id'] as String?);
     return Esp32Telemetry.fromJson(json);
+  }
+
+  Future<DeviceCommand> postCommand({
+    required String id,
+    required CommandType type,
+  }) async {
+    final body = jsonEncode({'id': id, 'type': type.value});
+    http.Response res;
+    try {
+      res = await http
+          .post(
+            _uri('/v1/commands'),
+            headers: {
+              'Content-Type': 'application/json',
+              ..._authHeaders,
+            },
+            body: body,
+          )
+          .timeout(const Duration(seconds: 4));
+    } on TimeoutException {
+      return _uncertainAfterPostFailure(id, type);
+    } on SocketException {
+      return _uncertainAfterPostFailure(id, type);
+    } on http.ClientException {
+      return _uncertainAfterPostFailure(id, type);
+    }
+
+    if (res.statusCode == 401) {
+      throw const Esp32Exception('Invalid or missing local device token');
+    }
+    if (res.statusCode != 200 && res.statusCode != 202) {
+      final json = _decode(res.body);
+      final error = json['error'] as String? ?? 'HTTP ${res.statusCode}';
+      throw Esp32Exception('command rejected: $error');
+    }
+
+    final json = _decode(res.body);
+    return DeviceCommand(
+      id: json['id'] as String? ?? id,
+      type: CommandType.fromString(json['type'] as String? ?? type.value),
+      status: CommandStatus.fromString(json['state'] as String? ?? 'accepted'),
+      reason: json['reason'] as String?,
+      createdAt: DateTime.now(),
+    );
+  }
+
+  Future<DeviceCommand> getCommandStatus(String id) async {
+    final res = await http
+        .get(_uri('/v1/commands', {'id': id}), headers: _authHeaders)
+        .timeout(const Duration(seconds: 2))
+        .onError(
+          (e, _) => throw Esp32Exception('command status request failed: $e'),
+        );
+    if (res.statusCode == 401) {
+      throw const Esp32Exception('Invalid or missing local device token');
+    }
+    if (res.statusCode == 404) {
+      return DeviceCommand(
+        id: id,
+        type: CommandType.feedNow,
+        status: CommandStatus.uncertain,
+        reason: 'No confirmation from ESP32 — check live telemetry before retrying',
+        createdAt: DateTime.now(),
+      );
+    }
+    if (res.statusCode != 200) {
+      throw Esp32Exception('command status HTTP ${res.statusCode}');
+    }
+    final json = _decode(res.body);
+    return DeviceCommand(
+      id: json['id'] as String? ?? id,
+      type: CommandType.fromString(json['type'] as String? ?? ''),
+      status: CommandStatus.fromString(json['state'] as String? ?? 'accepted'),
+      reason: json['reason'] as String?,
+      createdAt: DateTime.now(),
+    );
+  }
+
+  Future<DeviceCommand> _uncertainAfterPostFailure(
+    String id,
+    CommandType type,
+  ) async {
+    try {
+      final status = await getCommandStatus(id);
+      if (status.status != CommandStatus.uncertain || status.type != type) {
+        return status;
+      }
+    } catch (_) {}
+    return DeviceCommand(
+      id: id,
+      type: type,
+      status: CommandStatus.uncertain,
+      reason: 'No confirmation from ESP32 — check live telemetry before retrying',
+      createdAt: DateTime.now(),
+    );
   }
 
   Map<String, dynamic> _decode(String body) {

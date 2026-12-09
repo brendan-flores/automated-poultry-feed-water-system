@@ -1,20 +1,28 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../constants/app_constants.dart';
+
 /// User-configurable ESP32 local endpoint. Persisted via shared_preferences;
 /// falls back to --dart-define ESP32_HOST / ESP32_PORT, then the last verified
 /// bench address. The IP is DHCP — users must update it if the router changes it.
 class Esp32Settings {
   final String host;
   final int port;
+  final String token;
 
-  const Esp32Settings({required this.host, this.port = 80});
+  const Esp32Settings({
+    required this.host,
+    this.port = 80,
+    this.token = '',
+  });
 
   /// Default bench address (verified working); overridable via dart-define.
   static const String _defaultHost = '10.72.70.120';
 
   static const _hostKey = 'esp32_host';
   static const _portKey = 'esp32_port';
+  static const _tokenKey = 'esp32_token';
 
   static String get configuredDefaultHost =>
       const String.fromEnvironment('ESP32_HOST', defaultValue: _defaultHost);
@@ -41,22 +49,31 @@ class Esp32Settings {
 
   String get baseUrl => 'http://$host:$port';
 
-  Future<Esp32Settings> save({String? host, int? port}) async {
+  Future<Esp32Settings> save({String? host, int? port, String? token}) async {
     final prefs = await SharedPreferences.getInstance();
     final newHost = (host ?? this.host).trim();
     final newPort = port ?? this.port;
+    final newToken = token ?? this.token;
     await prefs.setString(_hostKey, newHost);
     await prefs.setInt(_portKey, newPort);
-    return Esp32Settings(host: newHost, port: newPort);
+    await prefs.setString(_tokenKey, newToken);
+    return Esp32Settings(host: newHost, port: newPort, token: newToken);
   }
 
   static Future<Esp32Settings> load() async {
     final prefs = await SharedPreferences.getInstance();
     final host = prefs.getString(_hostKey) ?? configuredDefaultHost;
     final port = prefs.getInt(_portKey) ?? configuredDefaultPort;
+    final token =
+        prefs.getString(_tokenKey) ??
+        const String.fromEnvironment(
+          AppConstants.localApiTokenKey,
+          defaultValue: '',
+        );
     return Esp32Settings(
       host: isValidHost(host) ? host : configuredDefaultHost,
       port: (port >= 1 && port <= 65535) ? port : configuredDefaultPort,
+      token: token,
     );
   }
 }
@@ -71,14 +88,22 @@ class Esp32SettingsController extends StateNotifier<Esp32Settings?> {
     state = await Esp32Settings.load();
   }
 
-  Future<void> update({required String host, required int port}) async {
+  Future<void> update({
+    required String host,
+    required int port,
+    String? token,
+  }) async {
     if (!Esp32Settings.isValidHost(host)) {
       throw ArgumentError('Invalid ESP32 host: $host');
     }
     if (port < 1 || port > 65535) {
       throw ArgumentError('Invalid port: $port');
     }
-    state = await Esp32Settings(host: host.trim(), port: port).save();
+    state = await Esp32Settings(
+      host: host.trim(),
+      port: port,
+      token: token ?? state?.token ?? '',
+    ).save();
   }
 }
 
