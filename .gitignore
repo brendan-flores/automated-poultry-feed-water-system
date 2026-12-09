@@ -74,3 +74,6 @@ supabase/.env
 
 # Generated files
 app/IMPLEMENTATION_SUMMARY.md
+
+# Runtime Supabase credentials (local dev fallback; never commit)
+coopcontrol/assets/config/secrets.json
