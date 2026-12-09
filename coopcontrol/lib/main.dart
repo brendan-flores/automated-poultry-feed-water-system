@@ -11,6 +11,14 @@ void main() async {
 
   // Initialize Supabase (returns false if keys not provided)
   final supabaseInitialized = await SupabaseClient.initialize();
+  if (supabaseInitialized) {
+    // Re-evaluate the router redirect on every auth event (session restore
+    // after hot restart, sign-out, token refresh) so the account state the
+    // user sees always matches the persisted Supabase session.
+    SupabaseClient.client!.client.auth.onAuthStateChange.listen((_) {
+      AppRouter.notifyAuthStateChanged();
+    });
+  }
   await NotificationService.instance.initialize();
 
   runApp(ProviderScope(child: MyApp(useSupabase: supabaseInitialized)));

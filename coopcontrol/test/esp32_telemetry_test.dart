@@ -185,7 +185,117 @@ void main() {
         'Tank Empty Lockout',
       );
       expect(formatFirmwareState('FEED_DISPENSING'), 'Dispensing');
+      expect(formatFirmwareState('WATER_AUTO_REFILLING'), 'Auto Refill');
       expect(formatFirmwareState(null), '—');
+    });
+  });
+
+  group('Water tray float (P19) telemetry', () {
+    Map<String, dynamic> trayTelemetry({
+      bool? trayAvailable,
+      int? raw,
+      int? debounced,
+      String? waterMode,
+    }) {
+      return {
+        'api_version': 'v1',
+        'device_id': 'dev-1',
+        'firmware': 'test',
+        'uptime_ms': 1000,
+        'time': <String, dynamic>{'synced': true},
+        'scale': <String, dynamic>{},
+        'hopper': <String, dynamic>{},
+        'reservoir': <String, dynamic>{
+          'pin': 25,
+          'raw': 1,
+          'debounced': 1,
+          'state': 'WATER_AVAILABLE',
+        },
+        'tray_water_available': trayAvailable,
+        'tray_float_raw': raw,
+        'tray_float_debounced': debounced,
+        'water_mode': waterMode,
+        'pump': <String, dynamic>{
+          'output': 'ON',
+          'firmware_state': 'WATER_AUTO_REFILLING',
+          'mode': waterMode,
+          'lockout': false,
+          'fault': false,
+        },
+        'auger': <String, dynamic>{},
+        'safety': <String, dynamic>{},
+      };
+    }
+
+    test('parses tray fields and water mode', () {
+      final t = Esp32Telemetry.fromJson(
+        trayTelemetry(
+          trayAvailable: false,
+          raw: 0,
+          debounced: 0,
+          waterMode: 'AUTO_REFILL',
+        ),
+      );
+      expect(t.trayWaterAvailable, isFalse);
+      expect(t.trayFloatRaw, 0);
+      expect(t.trayFloatDebounced, 0);
+      expect(t.waterMode, 'AUTO_REFILL');
+      expect(t.pump.mode, 'AUTO_REFILL');
+
+      final state = DeviceState.fromEsp32Telemetry(
+        t,
+        '10.0.0.1',
+        receivedAt: DateTime(2025, 1, 1),
+      );
+      expect(state.trayState, TrayState.low);
+      expect(state.trayRaw, 0);
+      expect(state.trayDebounced, 0);
+      expect(state.waterMode, 'AUTO_REFILL');
+      expect(state.trayState.readableLabel, 'Low — Refilling');
+    });
+
+    test('tray fields are null-safe on older firmware', () {
+      final t = Esp32Telemetry.fromJson(trayTelemetry());
+      expect(t.trayWaterAvailable, isNull);
+      expect(t.trayFloatRaw, isNull);
+      expect(t.trayFloatDebounced, isNull);
+      expect(t.waterMode, isNull);
+
+      final state = DeviceState.fromEsp32Telemetry(
+        t,
+        '10.0.0.1',
+        receivedAt: DateTime(2025, 1, 1),
+      );
+      expect(state.trayState, TrayState.unknown);
+      expect(state.trayState.readableLabel, 'Unknown');
+    });
+
+    test('cloud mapping prefers tray_water_available column', () {
+      final state = DeviceState.fromCloudJson({
+        'tray_water_available': false,
+        'tray_float_raw': 0,
+        'tray_float_debounced': 0,
+        'water_mode': 'AUTO_REFILL',
+        'last_seen': DateTime.now().toIso8601String(),
+      });
+      expect(state.trayState, TrayState.low);
+      expect(state.trayRaw, 0);
+      expect(state.trayDebounced, 0);
+      expect(state.waterMode, 'AUTO_REFILL');
+    });
+
+    test('cloud mapping falls back to legacy trough columns', () {
+      final low = DeviceState.fromCloudJson({
+        'trough_low': true,
+        'last_seen': DateTime.now().toIso8601String(),
+      });
+      expect(low.trayState, TrayState.low);
+
+      final ok = DeviceState.fromCloudJson({
+        'trough_status': 'ok',
+        'last_seen': DateTime.now().toIso8601String(),
+      });
+      expect(ok.trayState, TrayState.waterAvailable);
     });
   });
 }

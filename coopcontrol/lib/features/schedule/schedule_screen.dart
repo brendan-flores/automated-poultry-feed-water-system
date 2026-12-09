@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme/app_theme.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/widgets/app_toast.dart';
 import '../../core/supabase/supabase_client.dart';
 import '../../data/models/schedule.dart';
 import '../../data/repositories/schedule_repository.dart';
@@ -393,9 +394,7 @@ class ScheduleScreen extends ConsumerWidget {
             if (sheetContext.mounted) Navigator.pop(sheetContext);
           } catch (e) {
             if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Failed to add schedule: $e')),
-              );
+              AppToast.showError(context, 'Failed to add schedule: $e');
             }
           }
         },
@@ -416,9 +415,7 @@ class ScheduleScreen extends ConsumerWidget {
             if (sheetContext.mounted) Navigator.pop(sheetContext);
           } catch (e) {
             if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Failed to update schedule: $e')),
-              );
+              AppToast.showError(context, 'Failed to update schedule: $e');
             }
           }
         },
@@ -430,9 +427,7 @@ class ScheduleScreen extends ConsumerWidget {
             if (sheetContext.mounted) Navigator.pop(sheetContext);
           } catch (e) {
             if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Failed to delete schedule: $e')),
-              );
+              AppToast.showError(context, 'Failed to delete schedule: $e');
             }
           }
         },

@@ -33,6 +33,32 @@ enum ReservoirState {
   };
 }
 
+/// Water tray float (P19) — triggers automatic pump refill when low.
+enum TrayState {
+  unknown,
+  waterAvailable,
+  low;
+
+  static TrayState fromAvailable(bool? available) => switch (available) {
+    true => TrayState.waterAvailable,
+    false => TrayState.low,
+    null => TrayState.unknown,
+  };
+
+  /// Firmware /telemetry tray.state: 'TRAY_LOW' | 'WATER_AVAILABLE'.
+  static TrayState fromFirmware(String? s) => switch (s) {
+    'TRAY_LOW' => TrayState.low,
+    'WATER_AVAILABLE' => TrayState.waterAvailable,
+    _ => TrayState.unknown,
+  };
+
+  String get readableLabel => switch (this) {
+    TrayState.waterAvailable => 'Water Available',
+    TrayState.low => 'Low — Refilling',
+    TrayState.unknown => 'Unknown',
+  };
+}
+
 /// Safety interlocks (protection conditions) that are not hardware faults.
 enum SafetyInterlock {
   emergencyStop,
@@ -84,6 +110,7 @@ String formatFirmwareState(String? state) {
   if (state == null || state.isEmpty) return '—';
   return switch (state) {
     'WATER_IDLE' => 'Idle',
+    'WATER_AUTO_REFILLING' => 'Auto Refill',
     'WATER_REFILLING' => 'Refilling',
     'WATER_TANK_EMPTY_LOCKOUT' => 'Tank Empty Lockout',
     'WATER_PUMP_TIMEOUT_FAULT' => 'Pump Timeout Fault',
@@ -130,11 +157,17 @@ class DeviceState {
   final bool? hopperFresh;
   final int? hopperCycleAgeMs;
 
-  // Main reservoir float (P25) — the only float switch
+  // Main reservoir float (P25) — dry-run safety interlock
   final int? reservoirPin;
   final int? reservoirRaw;
   final int? reservoirDebounced;
   final ReservoirState reservoirState;
+
+  // Water tray float (P19) — automatic refill trigger (null on old firmware)
+  final int? trayRaw;
+  final int? trayDebounced;
+  final TrayState trayState;
+  final String? waterMode; // IDLE | AUTO_REFILL | MANUAL_REFILL | ...
 
   // Water pump — commanded GPIO state, not mechanical confirmation
   final bool? pumpOutput;
@@ -184,6 +217,10 @@ class DeviceState {
     this.reservoirRaw,
     this.reservoirDebounced,
     this.reservoirState = ReservoirState.unknown,
+    this.trayRaw,
+    this.trayDebounced,
+    this.trayState = TrayState.unknown,
+    this.waterMode,
     this.pumpOutput,
     this.pumpFirmwareState,
     this.pumpLockout,
@@ -232,6 +269,10 @@ class DeviceState {
       reservoirRaw: t.reservoir.raw,
       reservoirDebounced: t.reservoir.debounced,
       reservoirState: ReservoirState.fromFirmware(t.reservoir.state),
+      trayRaw: t.trayFloatRaw,
+      trayDebounced: t.trayFloatDebounced,
+      trayState: TrayState.fromAvailable(t.trayWaterAvailable),
+      waterMode: t.waterMode ?? t.pump.mode,
       pumpOutput: t.pump.output == 'ON',
       pumpFirmwareState: t.pump.firmwareState,
       pumpLockout: t.pump.lockout,
@@ -297,6 +338,20 @@ class DeviceState {
       reservoirState: reservoirDry == true
           ? ReservoirState.reservoirEmpty
           : ReservoirState.fromCloudStatus(reservoirStatus),
+      // Water tray (P19): prefer the dedicated tray_water_available column;
+      // fall back to the repurposed legacy trough columns.
+      trayRaw: (json['tray_float_raw'] as num?)?.toInt(),
+      trayDebounced: (json['tray_float_debounced'] as num?)?.toInt(),
+      trayState: TrayState.fromAvailable(
+        json['tray_water_available'] as bool?,
+      ) == TrayState.unknown
+          ? (json['trough_low'] == true
+                ? TrayState.low
+                : json['trough_status'] == 'ok'
+                ? TrayState.waterAvailable
+                : TrayState.unknown)
+          : TrayState.fromAvailable(json['tray_water_available'] as bool?),
+      waterMode: json['water_mode'] as String?,
       pumpOutput: null,
       pumpFirmwareState: null,
       pumpLockout: null,
@@ -342,6 +397,7 @@ class DeviceState {
     if (estop == true) return false;
     if (pumpOutput == true ||
         pumpFirmwareState == 'WATER_REFILLING' ||
+        pumpFirmwareState == 'WATER_AUTO_REFILLING' ||
         pumpFirmwareState == 'REFILLING') {
       return false;
     }
@@ -414,6 +470,10 @@ class DeviceState {
       reservoirRaw: reservoirRaw,
       reservoirDebounced: reservoirDebounced,
       reservoirState: reservoirState,
+      trayRaw: trayRaw,
+      trayDebounced: trayDebounced,
+      trayState: trayState,
+      waterMode: waterMode,
       pumpOutput: pumpOutput,
       pumpFirmwareState: pumpFirmwareState,
       pumpLockout: pumpLockout,

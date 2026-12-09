@@ -5,11 +5,35 @@ import 'package:go_router/go_router.dart';
 import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
 import '../../core/supabase/supabase_client.dart';
+import '../../core/widgets/app_toast.dart';
 
 /// Holds the currently logged-in user's profile row from `public.users`.
 final currentUserProfileProvider = StateProvider<Map<String, dynamic>?>(
   (ref) => null,
 );
+
+/// Loads the signed-in user's `public.users` profile once per provider
+/// lifetime. Watched by HomeScreen so the account survives hot restarts —
+/// the Supabase session is persisted, but this provider's state is not.
+final userProfileBootstrapProvider = FutureProvider<void>((ref) async {
+  final supabase = SupabaseClient.client;
+  if (supabase == null) return;
+  final user = supabase.client.auth.currentUser;
+  if (user == null) {
+    ref.read(currentUserProfileProvider.notifier).state = null;
+    return;
+  }
+  try {
+    final profile = await supabase.client
+        .from('users')
+        .select()
+        .eq('id', user.id)
+        .maybeSingle();
+    ref.read(currentUserProfileProvider.notifier).state = profile;
+  } catch (_) {
+    // Profile fetch is best-effort — the session itself is still valid.
+  }
+});
 
 /// Sign-in screen using the CoopControl theme and Supabase Auth.
 class AuthScreen extends ConsumerStatefulWidget {
@@ -62,8 +86,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         if (!mounted) return;
         final name = (profile?['full_name'] as String?)?.trim();
         if (name != null && name.isNotEmpty) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('Welcome back, $name')));
+          AppToast.showSuccess(context, 'Welcome back, $name');
         }
       }
 
@@ -71,8 +94,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       context.go(AppRouter.home);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Sign in failed: $e')));
+      AppToast.showError(context, 'Sign in failed: $e');
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }

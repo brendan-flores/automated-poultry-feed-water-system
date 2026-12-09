@@ -15,6 +15,16 @@ class Esp32Telemetry {
   final ScaleInfo scale;
   final HopperInfo hopper;
   final ReservoirInfo reservoir;
+
+  /// Water tray float (P19) — flat fields; all null on older firmware.
+  final bool? trayWaterAvailable;
+  final int? trayFloatRaw;
+  final int? trayFloatDebounced;
+
+  /// Pump operating mode: IDLE | AUTO_REFILL | MANUAL_REFILL |
+  /// RESERVOIR_LOCKOUT | FAULT (null on older firmware).
+  final String? waterMode;
+
   final PumpInfo pump;
   final AugerInfo auger;
   final SafetyInfo safety;
@@ -29,6 +39,10 @@ class Esp32Telemetry {
     required this.scale,
     required this.hopper,
     required this.reservoir,
+    this.trayWaterAvailable,
+    this.trayFloatRaw,
+    this.trayFloatDebounced,
+    this.waterMode,
     required this.pump,
     required this.auger,
     required this.safety,
@@ -49,6 +63,10 @@ class Esp32Telemetry {
       reservoir: ReservoirInfo.fromJson(
         json['reservoir'] as Map<String, dynamic>? ?? {},
       ),
+      trayWaterAvailable: json['tray_water_available'] as bool?,
+      trayFloatRaw: (json['tray_float_raw'] as num?)?.toInt(),
+      trayFloatDebounced: (json['tray_float_debounced'] as num?)?.toInt(),
+      waterMode: json['water_mode'] as String?,
       pump: PumpInfo.fromJson(json['pump'] as Map<String, dynamic>? ?? {}),
       auger: AugerInfo.fromJson(json['auger'] as Map<String, dynamic>? ?? {}),
       safety: SafetyInfo.fromJson(
@@ -158,12 +176,17 @@ class PumpInfo {
   final String
   output; // "ON" | "OFF" — commanded GPIO latch, not mechanical proof
   final String firmwareState;
+
+  /// Pump operating mode: IDLE | AUTO_REFILL | MANUAL_REFILL |
+  /// RESERVOIR_LOCKOUT | FAULT (null on older firmware).
+  final String? mode;
   final bool lockout;
   final bool fault;
 
   const PumpInfo({
     required this.output,
     required this.firmwareState,
+    this.mode,
     required this.lockout,
     required this.fault,
   });
@@ -171,6 +194,7 @@ class PumpInfo {
   factory PumpInfo.fromJson(Map<String, dynamic> json) => PumpInfo(
     output: json['output'] as String? ?? 'OFF',
     firmwareState: json['firmware_state'] as String? ?? 'UNKNOWN',
+    mode: json['mode'] as String?,
     lockout: json['lockout'] as bool? ?? false,
     fault: json['fault'] as bool? ?? false,
   );

@@ -2,23 +2,65 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/supabase/supabase_client.dart';
 import '../../features/auth/auth_screen.dart';
 import '../../features/auth/register_screen.dart';
 import '../../features/home/home_screen.dart';
-import '../../features/schedule/schedule_screen.dart';
+import '../../features/schedules/schedules_screen.dart';
 import '../../features/alerts/alerts_screen.dart';
 
 /// App router configuration
 /// Uses go_router for navigation
 class AppRouter {
   static const String home = '/home';
-  static const String schedule = '/schedule';
+
+  /// Single source of truth for feeding schedules — the ESP32-backed
+  /// [SchedulesScreen]. The legacy `/schedule` path redirects here.
+  static const String schedules = '/schedules';
+  static const String legacySchedule = '/schedule';
   static const String alerts = '/alerts';
   static const String auth = '/auth';
   static const String register = '/register';
 
+  /// Bumped on every Supabase auth-state change so [router] re-evaluates its
+  /// redirect (session restored on hot restart, sign-out, token refresh).
+  static final ValueNotifier<int> _authVersion = ValueNotifier<int>(0);
+
+  static void notifyAuthStateChanged() {
+    _authVersion.value++;
+  }
+
+  /// Session-aware redirect: a persisted Supabase session (restored by
+  /// Supabase.initialize on cold start AND hot restart) always lands on
+  /// /home; signed-out users are kept on the auth pages. Mock mode (no
+  /// Supabase) skips gating entirely.
+  static String? _authRedirect(BuildContext context, GoRouterState state) {
+    if (!SupabaseClient.isInitialized) return null;
+    final hasSession =
+        SupabaseClient.client?.client.auth.currentSession != null;
+    final location = state.matchedLocation;
+    final onAuthPage = location == auth || location == register;
+    if (hasSession && onAuthPage) return home;
+    if (!hasSession && !onAuthPage) return auth;
+    return null;
+  }
+
+  /// Legacy `/schedule` (Supabase-backed screen) is retired — every entry
+  /// point lands on the single ESP32-backed [SchedulesScreen] at `/schedules`.
+  static String? _legacyScheduleRedirect(
+    BuildContext context,
+    GoRouterState state,
+  ) {
+    if (state.matchedLocation == legacySchedule) return schedules;
+    return null;
+  }
+
   static final GoRouter router = GoRouter(
     initialLocation: auth,
+    refreshListenable: _authVersion,
+    redirect: (context, state) =>
+        _authRedirect(context, state) ??
+        _legacyScheduleRedirect(context, state),
     routes: [
       GoRoute(
         path: auth,
@@ -40,10 +82,11 @@ class AppRouter {
             name: 'home',
             builder: (context, state) => const HomeScreen(),
           ),
+          // Onboard ESP32 feeding schedules — the Schedule bottom-nav tab.
           GoRoute(
-            path: schedule,
-            name: 'schedule',
-            builder: (context, state) => const ScheduleScreen(),
+            path: schedules,
+            name: 'schedules',
+            builder: (context, state) => const SchedulesScreen(),
           ),
           GoRoute(
             path: alerts,
@@ -87,7 +130,7 @@ class _MainScaffold extends ConsumerWidget {
               context.go(AppRouter.home);
               break;
             case 1:
-              context.go(AppRouter.schedule);
+              context.go(AppRouter.schedules);
               break;
             case 2:
               context.go(AppRouter.alerts);
@@ -100,7 +143,7 @@ class _MainScaffold extends ConsumerWidget {
 
   int _getSelectedIndex(String location) {
     if (location.startsWith(AppRouter.home)) return 0;
-    if (location.startsWith(AppRouter.schedule)) return 1;
+    if (location.startsWith(AppRouter.schedules)) return 1;
     if (location.startsWith(AppRouter.alerts)) return 2;
     return 0;
   }

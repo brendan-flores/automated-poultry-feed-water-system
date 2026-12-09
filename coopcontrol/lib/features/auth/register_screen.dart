@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
 import '../../core/supabase/supabase_client.dart';
+import '../../core/widgets/app_toast.dart';
 
 /// Registration screen collecting user profile fields matching `public.users`.
 class RegisterScreen extends StatefulWidget {
@@ -70,19 +71,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
       if (response.session != null) {
         context.go(AppRouter.home);
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Account created! Please check your email to verify, then sign in.',
-            ),
-          ),
+        AppToast.show(
+          context,
+          'Account created! Please check your email to verify, then sign in.',
         );
         context.pop();
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Registration failed: $e')));
+      AppToast.showError(context, 'Registration failed: $e');
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }

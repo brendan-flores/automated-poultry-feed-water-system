@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../../app/router/app_router.dart';
 import '../../app/theme/app_theme.dart';
 import '../../core/networking/esp32_settings.dart';
+import '../../core/widgets/app_toast.dart';
 import '../../core/supabase/supabase_client.dart';
 import '../../data/models/device_command.dart';
 import '../../data/models/device_state.dart';
@@ -16,6 +17,8 @@ import '../../data/repositories/mock/mock_command_repository.dart';
 import '../../data/repositories/supabase/supabase_command_repository.dart';
 import 'dashboard_controller.dart';
 import '../auth/auth_screen.dart';
+import '../schedules/schedules_summary_card.dart';
+import 'water_tray_card.dart';
 
 final commandRepositoryProvider = Provider<CommandRepository>((ref) {
   final supabase = SupabaseClient.client;
@@ -36,8 +39,7 @@ final commandRepositoryProvider = Provider<CommandRepository>((ref) {
     esp32Client: ref.watch(esp32ClientProvider),
     telemetryRepository: localCtrl.telemetryRepository,
     fallback: fallback,
-    localTelemetryProvider: () =>
-        ref.read(localTelemetryProvider).valueOrNull,
+    localTelemetryProvider: () => ref.read(localTelemetryProvider).valueOrNull,
   );
   ref.onDispose(repo.dispose);
   return repo;
@@ -87,6 +89,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   Widget build(BuildContext context) {
     // Watch settings so polling (re)starts once the persisted IP loads.
     ref.watch(esp32SettingsProvider);
+    // Restore the account profile after hot restart / cold start.
+    ref.watch(userProfileBootstrapProvider);
+    // Eagerly load persisted feeding schedules so the summary card below
+    // shows the real count immediately on home build (not only after the
+    // Schedules screen has been opened once).
+    ref.watch(feedScheduleControllerProvider);
     final state = ref.watch(dashboardStateProvider);
     final localCtrl = ref.watch(localTelemetryProvider.notifier);
 
@@ -241,12 +249,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           _buildHopperCard(context, state),
           const SizedBox(height: AppTheme.spaceMd),
 
-          // D + E + F. Water reservoir, pump, auger
+          // D + D2. Main reservoir (P25 safety) + water tray (P19 refill)
           _buildReservoirCard(context, state),
+          const SizedBox(height: AppTheme.spaceMd),
+          WaterTrayCard(state: state),
           const SizedBox(height: AppTheme.spaceMd),
           _buildPumpCard(context, state),
           const SizedBox(height: AppTheme.spaceMd),
           _buildAugerCard(context, state),
+          const SizedBox(height: AppTheme.spaceMd),
+
+          // H. Onboard feeding schedules (ESP32 NVS + LAN sync)
+          _buildSchedulesCard(context, ref),
           const SizedBox(height: AppTheme.spaceMd),
 
           // Action buttons (Feed Now / Emergency Stop / Reset / Tare)
@@ -274,10 +288,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     final autoDiscovery = settings?.autoDiscovery ?? true;
     final localAsync = ref.watch(localTelemetryProvider);
     final local = localAsync.valueOrNull;
-    final localStale = local != null &&
+    final localStale =
+        local != null &&
         DateTime.now().difference(local.updatedAt) >= kLocalLiveWindow;
-    final searching = autoDiscovery &&
-        (discovery.isDiscovering || localStale);
+    final searching = autoDiscovery && (discovery.isDiscovering || localStale);
     final sourceLabel = switch (state.source) {
       TelemetrySource.local when isLiveLocal => 'LOCAL LIVE',
       TelemetrySource.local => 'LOCAL (STALE)',
@@ -491,7 +505,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         const Padding(
           padding: EdgeInsets.only(top: 4),
           child: Text(
-            'Single reservoir float — no trough monitoring',
+            'Main reservoir safety interlock — empty locks out the pump',
             style: TextStyle(fontSize: 11, color: AppTheme.onSurfaceVariant),
           ),
         ),
@@ -540,9 +554,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Refill Water runs a bounded 5 s pump cycle, protected by the '
-                  'reservoir float lockout and a 30 s dry-run cutoff. Output is '
-                  'the commanded GPIO latch, not motor confirmation.',
+                  'Auto-refills the tray when P19 reads low; manual Refill '
+                  'Water runs a bounded 5 s cycle. Both are guarded by the '
+                  'P25 reservoir interlock, P19 full shutoff, and a 30 s '
+                  'dry-run cutoff. Output is the commanded GPIO latch, not '
+                  'motor confirmation.',
                   style: TextStyle(
                     fontSize: 11,
                     color: AppTheme.onSurfaceVariant,
@@ -581,6 +597,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           valueColor: state.augerFault == true ? AppTheme.error : null,
         ),
       ],
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // H. Feeding schedules summary (ESP32 onboard scheduler)
+  // ------------------------------------------------------------------
+
+  Widget _buildSchedulesCard(BuildContext context, WidgetRef ref) {
+    final schedState = ref.watch(feedScheduleControllerProvider);
+    return SchedulesSummaryCard(
+      state: schedState,
+      onTap: () => context.push(AppRouter.schedules),
     );
   }
 
@@ -969,12 +997,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     CommandType type,
   ) async {
     final repo = ref.read(commandRepositoryProvider);
-    final messenger = ScaffoldMessenger.of(context);
 
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(content: Text('Sending ${type.value} — awaiting confirmation...')),
-    );
+    AppToast.show(context, 'Sending ${type.value} — awaiting confirmation...');
 
     try {
       final sent = await repo.sendCommand(
@@ -987,69 +1011,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       );
 
       if (!context.mounted) return;
-      messenger.hideCurrentSnackBar();
       final result = sent.isTerminal
           ? sent
           : await repo.commandStream
-              .firstWhere(
-                (cmd) =>
-                    cmd.id == sent.id &&
-                    cmd.status != CommandStatus.pending,
-              )
-              .timeout(const Duration(seconds: 15));
+                .firstWhere(
+                  (cmd) =>
+                      cmd.id == sent.id && cmd.status != CommandStatus.pending,
+                )
+                .timeout(const Duration(seconds: 15));
 
       if (!context.mounted) return;
-      messenger.hideCurrentSnackBar();
       final detail = (result.reason != null && result.reason!.isNotEmpty)
           ? ' (${result.reason})'
           : '';
-      final (message, background) = switch (result.status) {
-        CommandStatus.executed => (
-          '${type.value}: executed$detail',
-          AppTheme.primary,
-        ),
+      final (message, isError) = switch (result.status) {
+        CommandStatus.executed => ('${type.value}: executed$detail', false),
         CommandStatus.accepted => (
           '${type.value}: queued on device$detail',
-          AppTheme.secondary,
+          false,
         ),
-        CommandStatus.rejected => (
-          '${type.value}: rejected$detail',
-          AppTheme.error,
-        ),
+        CommandStatus.rejected => ('${type.value}: rejected$detail', true),
         CommandStatus.uncertain => (
           '${type.value}: outcome uncertain — verify live telemetry before retrying',
-          AppTheme.error,
+          true,
         ),
-        CommandStatus.done => (
-          '${type.value}: done$detail',
-          AppTheme.primary,
-        ),
-        CommandStatus.failed => (
-          '${type.value}: failed$detail',
-          AppTheme.error,
-        ),
+        CommandStatus.done => ('${type.value}: done$detail', false),
+        CommandStatus.failed => ('${type.value}: failed$detail', true),
         CommandStatus.pending => (
           '${type.value}: submitted — waiting for device response',
-          AppTheme.secondary,
+          false,
         ),
       };
-      messenger.showSnackBar(
-        SnackBar(content: Text(message), backgroundColor: background),
-      );
+      if (isError) {
+        AppToast.showError(context, message);
+      } else {
+        AppToast.showSuccess(context, message);
+      }
     } on TimeoutException {
       if (!context.mounted) return;
-      messenger.hideCurrentSnackBar();
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('${type.value} submitted — waiting for device response'),
-        ),
+      AppToast.show(
+        context,
+        '${type.value} submitted — waiting for device response',
       );
     } catch (e) {
       if (!context.mounted) return;
-      messenger.hideCurrentSnackBar();
-      messenger.showSnackBar(
-        SnackBar(content: Text('Failed to send ${type.value}: $e')),
-      );
+      AppToast.showError(context, 'Failed to send ${type.value}: $e');
     }
   }
 
@@ -1319,7 +1325,10 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
             token: _tokenController.text,
             autoDiscovery: autoDiscovery,
           );
-      if (mounted) Navigator.pop(context);
+      if (mounted) {
+        AppToast.showSuccess(context, 'ESP32 connection saved');
+        Navigator.pop(context);
+      }
     } catch (e) {
       setState(() => _error = '$e');
     }
@@ -1347,9 +1356,8 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
               style: TextStyle(fontSize: 12),
             ),
             value: autoDiscovery,
-            onChanged: (v) => ref
-                .read(esp32SettingsProvider.notifier)
-                .setAutoDiscovery(v),
+            onChanged: (v) =>
+                ref.read(esp32SettingsProvider.notifier).setAutoDiscovery(v),
           ),
           if (autoDiscovery) ...[
             Row(
@@ -1384,10 +1392,7 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
                   discovery.lastError!,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: AppTheme.error,
-                  ),
+                  style: const TextStyle(fontSize: 11, color: AppTheme.error),
                 ),
               ),
             const SizedBox(height: 8),
@@ -1395,10 +1400,7 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
             const Text(
               'Enter the ESP32 local IP address. It may change when the '
               'router reassigns DHCP leases.',
-              style: TextStyle(
-                fontSize: 12,
-                color: AppTheme.onSurfaceVariant,
-              ),
+              style: TextStyle(fontSize: 12, color: AppTheme.onSurfaceVariant),
             ),
             const SizedBox(height: 12),
             TextField(
