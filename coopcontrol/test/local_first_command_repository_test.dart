@@ -119,7 +119,7 @@ void main() {
   test('returns uncertain and never delegates after local POST failure', () async {
     final fallback = FakeFallbackRepository();
     final client = FakeEsp32Client(
-      commandError: const Esp32Exception('timeout'),
+      commandError: TimeoutException('transport timeout'),
     );
     final repo = LocalFirstCommandRepository(
       esp32Client: client,
@@ -139,5 +139,34 @@ void main() {
     expect(client.postCount, 1);
     expect(fallback.sendCount, 0);
     expect(result.status, CommandStatus.uncertain);
+  });
+
+  test('propagates HTTP client errors instead of reporting uncertain', () async {
+    final fallback = FakeFallbackRepository();
+    final client = FakeEsp32Client(
+      commandError: const Esp32ClientException(
+        statusCode: 422,
+        serverError: 'unsupported_command',
+        message: 'ESP32 HTTP 422: unsupported_command',
+      ),
+    );
+    final repo = LocalFirstCommandRepository(
+      esp32Client: client,
+      telemetryRepository: FakeTelemetryRepository(),
+      fallback: fallback,
+    );
+
+    await expectLater(
+      repo.sendCommand(
+        DeviceCommand(
+          id: '',
+          type: CommandType.refillWater,
+          status: CommandStatus.pending,
+          createdAt: DateTime.now(),
+        ),
+      ),
+      throwsA(isA<Esp32ClientException>()),
+    );
+    expect(fallback.sendCount, 0);
   });
 }

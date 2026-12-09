@@ -99,6 +99,48 @@ void main() {
       }, () => MockClient((request) async => response(401, {'error': 'unauthorized'})));
     });
 
+    test('surfaces 400 invalid_json as client exception, not uncertain', () async {
+      final client = Esp32Client(host: '10.0.0.2');
+      await http.runWithClient(() async {
+        expect(
+          () => client.postCommand(id: 'cmd-7', type: CommandType.feedNow),
+          throwsA(
+            isA<Esp32ClientException>()
+                .having((e) => e.statusCode, 'statusCode', 400)
+                .having((e) => e.serverError, 'serverError', 'invalid_json')
+                .having(
+                  (e) => e.message,
+                  'message',
+                  contains('invalid_json'),
+                ),
+          ),
+        );
+      }, () => MockClient((request) async =>
+          response(400, {'error': 'invalid_json'})));
+    });
+
+    test('surfaces 422 unsupported_command as client exception', () async {
+      final client = Esp32Client(host: '10.0.0.2');
+      await http.runWithClient(() async {
+        expect(
+          () => client.postCommand(
+            id: 'cmd-8',
+            type: CommandType.refillWater,
+          ),
+          throwsA(
+            isA<Esp32ClientException>()
+                .having((e) => e.statusCode, 'statusCode', 422)
+                .having(
+                  (e) => e.serverError,
+                  'serverError',
+                  'unsupported_command',
+                ),
+          ),
+        );
+      }, () => MockClient((request) async =>
+          response(422, {'error': 'unsupported_command'})));
+    });
+
     test('falls back to command status after transport timeout', () async {
       final client = Esp32Client(host: '10.0.0.2');
       await http.runWithClient(() async {

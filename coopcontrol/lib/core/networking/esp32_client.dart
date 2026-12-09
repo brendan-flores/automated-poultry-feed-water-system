@@ -15,6 +15,21 @@ class Esp32Exception implements Exception {
   String toString() => 'Esp32Exception: $message';
 }
 
+/// Exception raised when the ESP32 returns an HTTP client/server error.
+class Esp32ClientException extends Esp32Exception {
+  final int statusCode;
+  final String? serverError;
+
+  const Esp32ClientException({
+    required this.statusCode,
+    this.serverError,
+    String? message,
+  }) : super(message ?? 'HTTP $statusCode');
+
+  @override
+  String toString() => 'Esp32ClientException: $message';
+}
+
 /// Minimal health snapshot from GET /health.
 class Esp32Health {
   final String deviceId;
@@ -132,9 +147,23 @@ class Esp32Client {
       throw const Esp32Exception('Invalid or missing local device token');
     }
     if (res.statusCode != 200 && res.statusCode != 202) {
-      final json = _decode(res.body);
-      final error = json['error'] as String? ?? 'HTTP ${res.statusCode}';
-      throw Esp32Exception('command rejected: $error');
+      Map<String, dynamic>? json;
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic>) json = decoded;
+      } catch (_) {}
+      final serverError = json?['error'] as String?;
+      // 5xx means the device may have received but failed to confirm the
+      // command — recover via GET /v1/commands?id=... before reporting.
+      if (res.statusCode >= 500) {
+        return _uncertainAfterPostFailure(id, type);
+      }
+      throw Esp32ClientException(
+        statusCode: res.statusCode,
+        serverError: serverError,
+        message: 'ESP32 HTTP ${res.statusCode}'
+            '${serverError != null ? ': $serverError' : ''}',
+      );
     }
 
     final json = _decode(res.body);

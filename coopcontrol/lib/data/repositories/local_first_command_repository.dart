@@ -38,6 +38,10 @@ class LocalFirstCommandRepository implements CommandRepository {
       final result = await client.postCommand(id: id, type: command.type);
       _controller.add(result);
       return result;
+    } on Esp32Exception {
+      // Auth failures and HTTP 4xx rejections are definitive — surface them
+      // instead of reporting an uncertain outcome.
+      rethrow;
     } catch (_) {
       return DeviceCommand(
         id: id,
