@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../../data/models/device_command.dart';
 import '../../data/models/esp32_telemetry.dart';
+import '../../data/models/feed_schedule.dart';
 
 /// Errors raised by [Esp32Client].
 class Esp32Exception implements Exception {
@@ -44,6 +45,22 @@ class Esp32Health {
     required this.uptimeS,
     required this.wifiConnected,
     required this.rssi,
+  });
+}
+
+/// Result of GET/PUT /v1/schedules: the ESP32's clock context plus its
+/// stored schedule list.
+class Esp32SchedulesResult {
+  final bool timeSynced;
+  final String currentTime; // "HH:MM:SS" while synced, "" otherwise
+  final int weekday; // 0=Sun..6=Sat, -1 while unsynced
+  final List<FeedSchedule> schedules;
+
+  const Esp32SchedulesResult({
+    required this.timeSynced,
+    required this.currentTime,
+    required this.weekday,
+    required this.schedules,
   });
 }
 
@@ -116,6 +133,102 @@ class Esp32Client {
     final json = _decode(res.body);
     _verifyDevice(json['device_id'] as String?);
     return Esp32Telemetry.fromJson(json);
+  }
+
+  /// GET /v1/schedules — unauthenticated read of the ESP32's stored
+  /// schedules plus its NTP clock context.
+  Future<Esp32SchedulesResult> fetchSchedules() async {
+    final res = await http
+        .get(_uri('/v1/schedules'))
+        .timeout(timeout)
+        .onError(
+          (e, _) => throw Esp32Exception('schedules request failed: $e'),
+        );
+
+    if (res.statusCode != 200) {
+      throw Esp32Exception('schedules HTTP ${res.statusCode}');
+    }
+    final json = _decode(res.body);
+    _verifyDevice(json['device_id'] as String?);
+    return _parseSchedulesResult(json);
+  }
+
+  /// PUT /v1/schedules — replace the ESP32's schedule list. Requires the
+  /// X-Device-Token header; the firmware validates every entry and persists
+  /// to NVS, so schedules fire autonomously without the phone.
+  Future<Esp32SchedulesResult> pushSchedules(
+    List<FeedSchedule> schedules,
+  ) async {
+    if (schedules.length > FeedSchedule.maxCount) {
+      throw Esp32Exception(
+        'too many schedules (${schedules.length} > ${FeedSchedule.maxCount})',
+      );
+    }
+    final body = jsonEncode({
+      'schedules': schedules.map((s) => s.toJson()).toList(),
+    });
+    http.Response res;
+    try {
+      res = await http
+          .put(
+            _uri('/v1/schedules'),
+            headers: {
+              'Content-Type': 'application/json',
+              ..._authHeaders,
+            },
+            body: body,
+          )
+          .timeout(const Duration(seconds: 4));
+    } on TimeoutException {
+      throw const Esp32Exception('schedules push timed out');
+    } on SocketException catch (e) {
+      throw Esp32Exception('schedules push failed: $e');
+    } on http.ClientException catch (e) {
+      throw Esp32Exception('schedules push failed: $e');
+    }
+
+    if (res.statusCode == 401) {
+      throw const Esp32Exception('Invalid or missing local device token');
+    }
+    if (res.statusCode != 200) {
+      Map<String, dynamic>? json;
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic>) json = decoded;
+      } catch (_) {}
+      final serverError = json?['error'] as String?;
+      throw Esp32ClientException(
+        statusCode: res.statusCode,
+        serverError: serverError,
+        message: 'ESP32 schedules HTTP ${res.statusCode}'
+            '${serverError != null ? ': $serverError' : ''}',
+      );
+    }
+    final json = _decode(res.body);
+    _verifyDevice(json['device_id'] as String?);
+    return _parseSchedulesResult(json);
+  }
+
+  Esp32SchedulesResult _parseSchedulesResult(Map<String, dynamic> json) {
+    final raw = json['schedules'];
+    final schedules = <FeedSchedule>[];
+    if (raw is List) {
+      for (final entry in raw) {
+        if (entry is Map<String, dynamic>) {
+          try {
+            schedules.add(FeedSchedule.fromJson(entry));
+          } catch (_) {
+            // Skip malformed entries rather than failing the whole sync.
+          }
+        }
+      }
+    }
+    return Esp32SchedulesResult(
+      timeSynced: json['time_synced'] as bool? ?? false,
+      currentTime: json['current_time'] as String? ?? '',
+      weekday: (json['weekday'] as num?)?.toInt() ?? -1,
+      schedules: schedules,
+    );
   }
 
   Future<DeviceCommand> postCommand({

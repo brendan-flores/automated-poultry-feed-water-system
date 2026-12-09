@@ -9,8 +9,8 @@ import '../../data/repositories/alert_repository.dart';
 import '../../data/repositories/mock/mock_alert_repository.dart';
 import '../../data/repositories/supabase/supabase_alert_repository.dart';
 import '../../data/models/device_state.dart';
+import '../../data/models/feed_schedule.dart';
 import '../home/dashboard_controller.dart';
-import '../schedule/schedule_screen.dart';
 
 // Providers
 final alertRepositoryProvider = Provider<AlertRepository>((ref) {
@@ -498,7 +498,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
 
   Widget _buildEmptyState(BuildContext context) {
     final deviceState = ref.watch(dashboardStateProvider);
-    final schedules = ref.watch(schedulesProvider).valueOrNull ?? [];
+    final schedules = ref.watch(feedScheduleControllerProvider).schedules;
 
     final feedSiloText = deviceState.hopperPercent != null
         ? '${deviceState.hopperPercent!.clamp(0, 100).round()}%'
@@ -513,19 +513,14 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
     final enabledSchedules = schedules.where((s) => s.enabled).toList();
     String nextFeedText = 'None';
     if (enabledSchedules.isNotEmpty) {
-      final now = TimeOfDay.now();
-      final nowMinutes = now.hour * 60 + now.minute;
-      enabledSchedules.sort(
-        (a, b) => (a.time.hour * 60 + a.time.minute).compareTo(
-          b.time.hour * 60 + b.time.minute,
-        ),
+      final next = FeedSchedule.nextOccurrenceAmong(
+        enabledSchedules,
+        DateTime.now(),
       );
-      final upcoming = enabledSchedules.firstWhere(
-        (s) => (s.time.hour * 60 + s.time.minute) >= nowMinutes,
-        orElse: () => enabledSchedules.first,
-      );
-      nextFeedText =
-          '${upcoming.time.hour.toString().padLeft(2, '0')}:${upcoming.time.minute.toString().padLeft(2, '0')}';
+      if (next != null) {
+        nextFeedText =
+            '${next.hour.toString().padLeft(2, '0')}:${next.minute.toString().padLeft(2, '0')}';
+      }
     }
 
     return Container(
