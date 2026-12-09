@@ -464,6 +464,102 @@ The following must be decided before implementation:
 
 No specific API, cloud provider, database, or protocol is assumed by this specification.
 
+## 6.5 Local Network Auto-Discovery
+
+The ESP32 uses a DHCP-assigned LAN address that can change when the router
+reassigns leases or the device reconnects. To keep the mobile application
+connected without manual reconfiguration, the system implements automatic
+local discovery and fast IP re-synchronization.
+
+### Discovery transports
+
+| Layer | Mechanism | Purpose |
+|---|---|---|
+| UDP broadcast | Probe `COOPCONTROL_DISCOVER` → `255.255.255.255:42109` | Immediate on-demand discovery; works on networks that block multicast |
+| UDP beacon | `coopcontrol_announce` JSON broadcast every 5 s | Passive discovery — apps that missed the probe still learn the current IP |
+| mDNS / DNS-SD | `_http._tcp` service `coopcontrol.local` with `device_id` TXT record | Standard LAN discovery on platforms that support multicast |
+
+The ESP32 replies to each probe and each beacon with a JSON announce packet:
+
+```json
+{"type":"coopcontrol_announce","device_id":"<uuid>","ip":"<lan-ip>","port":80,"firmware":"<version>"}
+```
+
+The ESP32 restarts mDNS and re-announces on every `ARDUINO_EVENT_WIFI_STA_GOT_IP`
+event, so a DHCP address change is advertised within one loop iteration.
+
+### Endpoint verification
+
+Every discovered candidate `(ip, port)` — from UDP or mDNS — must pass
+`GET /health` verification (1500 ms timeout) before the app adopts it. When a
+Supabase `device_id` is configured, the `/health` response `device_id` must
+match exactly; mismatched devices are rejected. `GET /health` always includes
+`device_id`, `firmware`, `uptime_s`, `wifi`, `rssi`, and `time_synced`.
+
+### Fast IP re-synchronization
+
+- Local telemetry polling uses 1500 ms request timeouts.
+- The telemetry repository declares the device unavailable after **2
+  consecutive failures** (~3 s), triggering an automatic discovery scan.
+- When discovery verifies a new `(ip, port)`, the app persists it immediately;
+  the ESP32 client reconnects without user input.
+- Users can toggle **Automatic LAN Discovery** in the ESP32 Connection dialog,
+  trigger **Scan Now** manually, or switch to **Manual** mode with explicit
+  host/port entry.
+
+## 6.6 Credential & Endpoint Sync (Stage 2)
+
+### Supabase `devices` columns
+
+`public.devices` carries three additional columns:
+
+| Column | Purpose |
+|---|---|
+| `local_api_token` | Device-scoped bearer token for local HTTP endpoints (`X-Device-Token`) |
+| `last_local_ip` | Most recent LAN IP the ESP32 reported |
+| `last_local_port` | Most recent LAN port (default 80) |
+
+Access is restricted: `authenticated` users get `SELECT, UPDATE` under RLS
+(own devices via `auth.uid() = user_id`, plus a claim policy letting a signed-in
+user take ownership of an unclaimed row where `user_id IS NULL`). `anon` has
+**no** `SELECT` on `devices`.
+
+### Device → cloud endpoint sync
+
+The ESP32 resolves its local API token at boot (NVS `coopauth`/`token` →
+compile-time `LOCAL_API_TOKEN` if real → freshly generated 32-hex random
+token) and POSTs `{p_device_id, p_local_api_token, p_last_local_ip,
+p_last_local_port}` to the `sync_device_endpoint` SECURITY DEFINER RPC
+(`GRANT EXECUTE` to `anon, authenticated`) on first Wi-Fi connect, on every
+`GOT_IP` event, and after pairing — so `last_local_ip` tracks DHCP changes.
+
+### Cloud-assisted LAN IP fallback
+
+The app reads `local_api_token` / `last_local_ip` / `last_local_port` from
+`devices` (claiming the row first when `user_id IS NULL`). The synced IP is
+probed as a **tertiary discovery candidate** alongside UDP broadcast and mDNS,
+verified by the same `GET /health` + `device_id` check. The synced token
+replaces the `--dart-define` fallback in ESP32 settings.
+
+### Offline LAN pairing (30-second window)
+
+When the device is unreachable over both LAN and cloud paths, physical access
+opens a pairing window: the Serial `p` command sets `pairingActive` for
+`PAIRING_WINDOW_MS` (30 s). During the window `POST /v1/pair` accepts an
+optional `{"token":"<32-hex>"}` body — or generates a fresh token — persists
+it to NVS, closes the window, and queues a Supabase endpoint sync. Outside the
+window the endpoint returns `403 {"error":"pairing_closed"}`.
+
+### Runtime configuration fallback
+
+Supabase credentials resolve in order: `--dart-define` flags → bundled
+`assets/config/secrets.json` (git-ignored; template at
+`secrets.example.json`) → mock mode. This lets plain `flutter run` work
+without build flags. Credential sync re-runs on `signedIn`/`initialSession`
+auth events so `local_api_token` and `last_local_ip` arrive immediately
+after login. LAN discovery uses only UDP broadcast + the cloud fallback IP,
+which works on Android Wi-Fi hotspots (no multicast dependency).
+
 ---
 
 # 7. Safety and Error Handling
