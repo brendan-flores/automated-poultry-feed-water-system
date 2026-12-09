@@ -14,8 +14,13 @@ constexpr uint8_t PIN_AUGER     = 14;  // HW-548 MOSFET -> SGM37 12V auger (Acti
 constexpr uint8_t PIN_TRIG      = 27;  // HC-SR04 Trigger
 constexpr uint8_t PIN_ECHO      = 26;  // HC-SR04 Echo via 1k/2k divider
 
-// Float switch pin (INPUT_PULLUP) — single retained switch, main reservoir only
+// Float switch pins (INPUT_PULLUP hinged levers, other wire to GND) —
+// FLOAT_ACTIVE_STATE LOW: HIGH = lever angled up / water available,
+// LOW = lever straight / no water
+//   P25: Main water reservoir — safety monitor / dry-run interlock
+//   P19: Water tray — automatic refill trigger for the R385 pump
 constexpr uint8_t PIN_FLOAT_RESERVOIR = 25;  // Main reservoir float switch (WATER_AVAILABLE / RESERVOIR_EMPTY)
+constexpr uint8_t PIN_FLOAT_TRAY      = 19;  // Water tray float switch (WATER_AVAILABLE / TRAY_LOW)
 
 // HX711 load cell pins
 constexpr uint8_t PIN_HX711_DT  = 16;  // HX711 Data (DT)

@@ -23,11 +23,14 @@ constexpr unsigned long NET_FAIL_REPEAT_MS       = 30000UL; // repeat interval f
 constexpr unsigned long HOPPER_PING_GAP_MS        = 40UL;    // spacing between pings (avoid echo crosstalk)
 
 // --- Float switch polarity ---
-// The retained reservoir float uses INPUT_PULLUP. With the switch open the pin
-// reads HIGH; closed to GND it reads LOW. Flip if the float is wired oppositely.
-constexpr uint8_t FLOAT_ACTIVE_STATE = LOW;                            // generic "switch actuated (closed to GND)" level
-constexpr uint8_t FLOAT_RESERVOIR_EMPTY_STATE = FLOAT_ACTIVE_STATE;    // PIN_FLOAT_RESERVOIR == this => RESERVOIR EMPTY
-constexpr unsigned long FLOAT_DEBOUNCE_MS   = 1500UL;                  // 1500 ms debounce on the reservoir float
+// Both hinged-lever float switches use INPUT_PULLUP with the other wire to
+// GND. With the switch open the pin reads HIGH (pull-up); closed to GND it
+// reads LOW. HIGH = water available / lever angled up; LOW = no water /
+// lever hanging straight.
+constexpr uint8_t FLOAT_ACTIVE_STATE = LOW;                            // "no water / low water" level (switch closed to GND)
+constexpr uint8_t FLOAT_RESERVOIR_EMPTY_STATE = FLOAT_ACTIVE_STATE;    // PIN_FLOAT_RESERVOIR == LOW => RESERVOIR EMPTY
+constexpr uint8_t FLOAT_TRAY_LOW_STATE      = FLOAT_ACTIVE_STATE;      // PIN_FLOAT_TRAY == LOW => TRAY LOW (needs refill)
+constexpr unsigned long FLOAT_DEBOUNCE_MS   = 1500UL;                  // 1500 ms debounce on both float switches
 
 // --- Safety timeouts ---
 constexpr unsigned long PUMP_TIMEOUT_MS = 30000UL;  // 30 s max continuous pump run (dry-run protection)
@@ -95,6 +98,13 @@ static constexpr BaseType_t  CLOUD_TASK_CORE      = 0;
 
 // How long the cloud task waits for the main loop to report a command result
 static constexpr uint32_t COMMAND_RESULT_TIMEOUT_MS = 3000;
+
+// --- Onboard feeding schedules (NVS "coopsched", fired by the NTP-synced clock) ---
+static constexpr uint8_t  MAX_FEED_SCHEDULES    = 8;
+static constexpr float    SCHEDULE_MIN_PORTION_G = 10.0f;
+static constexpr float    SCHEDULE_MAX_PORTION_G = 1000.0f;
+static constexpr size_t   SCHEDULE_ID_MAX_LEN    = 36;   // chars, excluding NUL
+static constexpr size_t   SCHEDULE_LABEL_MAX_LEN = 32;   // chars, excluding NUL
 
 // ============================================================================
 // 3) TEST CONFIGURATION

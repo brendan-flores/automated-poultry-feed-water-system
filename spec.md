@@ -189,12 +189,13 @@ The application must provide a manual water replenishment control when permitted
 
 The ESP32 must retain responsibility for controlling the pump and preventing unsafe operation.
 
-Resolved behavior (OD-017):
+Resolved behavior (OD-017, updated for dual-float P19/P25 control):
 
-- A manual refill request (`refill_water` command or the `w` bench shortcut) runs a single bounded pump cycle of `PUMP_REFILL_DURATION_MS` (5000 ms), after which the pump turns OFF and the system returns to `WATER_IDLE`.
-- The command is rejected when the emergency stop is latched, the pump timeout fault is active, a refill is already in progress, or the main reservoir float (`PIN_FLOAT_RESERVOIR`, P25) reports `RESERVOIR_EMPTY` / `WATER_TANK_EMPTY_LOCKOUT`.
-- If the reservoir float reads empty at any point during a refill, the pump is switched OFF immediately and the system enters `WATER_TANK_EMPTY_LOCKOUT` until water returns.
-- `PUMP_TIMEOUT_MS` (30000 ms) remains the hard dry-run safety ceiling: exceeding it latches `WATER_PUMP_TIMEOUT_FAULT` until faults are reset.
+- **P25 — Main Water Reservoir float (`PIN_FLOAT_RESERVOIR`, GPIO 25, `INPUT_PULLUP`):** safety monitor / dry-run interlock only. When it debounces to `RESERVOIR_EMPTY`, the pump is forced OFF and the system enters `WATER_TANK_EMPTY_LOCKOUT`, blocking BOTH automatic and manual pump activation until water returns.
+- **P19 — Water Tray float (`PIN_FLOAT_TRAY`, GPIO 19, `INPUT_PULLUP`):** automatic refill trigger. When it debounces to `TRAY_LOW` while P25 confirms reservoir water is available and no water fault is active, the ESP32 automatically runs the R385 pump (`WATER_AUTO_REFILLING`) until P19 reports water available again.
+- Both floats share the same `FLOAT_ACTIVE_STATE = LOW` polarity and the non-blocking `FLOAT_DEBOUNCE_MS` (1500 ms) leaky-bucket debounce, so ripples/pump vibration cannot chatter the MOSFET. With `INPUT_PULLUP` + hinged levers: pin `HIGH` (lever angled up by water, switch open) = water available; pin `LOW` (lever hanging straight, closed to GND) = no/low water.
+- Every pump run — auto or manual — is cut OFF immediately when P19 debounces back to water-available/full, when P25 drops to empty mid-cycle (→ `WATER_TANK_EMPTY_LOCKOUT`), or when continuous runtime exceeds `PUMP_TIMEOUT_MS` (30000 ms → latched `WATER_PUMP_TIMEOUT_FAULT` until `reset_faults`/`'r'`).
+- A manual refill request (`refill_water` command or the `w` bench shortcut) is rejected when the emergency stop is latched, the pump timeout fault is active, a refill (auto or manual) is already in progress, the reservoir is empty/locked out, or the water tray already reports water available. When accepted it runs a bounded `PUMP_REFILL_DURATION_MS` (5000 ms) cycle in `WATER_REFILLING`, then returns to `WATER_IDLE`.
 - `emergency_stop` cuts the pump OFF immediately and latches both actuators until `reset_faults`.
 
 ## 3.3 Mobile Application Information Requirements
@@ -333,21 +334,27 @@ Additional protections, including motor timeouts and sensor fault handling, must
 
 ### 4.4.2 Automatic Water Replenishment Workflow
 
-1. The float switch monitors the water level in the drinking trough.
-2. When the water level reaches the configured lower-level condition, the float switch signals the ESP32.
-3. The ESP32 activates the 12V water pump through the MOSFET driver.
-4. The pump transfers water from the reservoir to the drinking trough.
-5. As the water level rises, the float switch detects the upper-level condition.
-6. The ESP32 deactivates the pump.
-7. The system updates the water status.
+Two hinged-lever float switches on `INPUT_PULLUP` pins (other wire to GND, `FLOAT_ACTIVE_STATE = LOW` — HIGH = lever angled up / water available, LOW = lever straight / no water):
+
+- **P25 — Main Water Reservoir** (`PIN_FLOAT_RESERVOIR`): safety monitor only. Debounced `LOW` (no water) → `RESERVOIR_EMPTY` forces the pump OFF and locks out all pump activation (`WATER_TANK_EMPTY_LOCKOUT`) until water returns (debounced `HIGH`).
+- **P19 — Water Tray / Drinking Trough** (`PIN_FLOAT_TRAY`): refill trigger. Debounced `LOW` = tray low; debounced `HIGH` = tray water available / full.
+
+Workflow:
+
+1. The P19 float monitors the water level in the drinking trough (debounced 1500 ms).
+2. When the tray reaches the lower-level condition (`TRAY_LOW`), and P25 confirms the main reservoir has water, the ESP32 activates the 12V R385 pump through the MOSFET driver (`WATER_AUTO_REFILLING`).
+3. The pump transfers water from the reservoir to the drinking trough.
+4. As the water level rises, P19 detects the upper-level condition and the ESP32 deactivates the pump immediately.
+5. The run also terminates if P25 reports the reservoir empty mid-cycle (→ lockout) or if runtime exceeds the 30 s `PUMP_TIMEOUT_MS` safety ceiling (→ latched fault).
+6. The system updates the water status (`tray_water_available`, `tray_float_raw`, `tray_float_debounced`, `water_mode` in `/telemetry` and `device_state`).
 
 ### 4.4.3 Water System Requirements
 
 The firmware must:
 
-- Read the float-switch state.
-- Activate the pump when replenishment is required.
-- Stop the pump when the upper-level condition is detected.
+- Read both float-switch states (P25 reservoir, P19 tray) with identical debounce filtering.
+- Activate the pump automatically when the tray needs replenishment and the reservoir has water.
+- Stop the pump when the tray reports full, when the reservoir runs dry, or at the 30 s timeout.
 - Report the water-system status to the mobile application.
 
 The exact electrical logic of the float switch, including normally open or normally closed configuration, must be verified against the selected hardware.
@@ -559,6 +566,69 @@ without build flags. Credential sync re-runs on `signedIn`/`initialSession`
 auth events so `local_api_token` and `last_local_ip` arrive immediately
 after login. LAN discovery uses only UDP broadcast + the cloud fallback IP,
 which works on Android Wi-Fi hotspots (no multicast dependency).
+
+## 6.7 Onboard Feeding Schedules (`/v1/schedules`)
+
+Feeding schedules are stored on the ESP32 in NVS (namespace `coopsched`) and
+executed autonomously on the device's NTP-synced clock (UTC+8, Philippine
+Time). Up to `MAX_FEED_SCHEDULES` (8) schedules are supported; each entry
+contains `id` (≤36 chars), `label` (≤32 chars), `hour` (0–23), `minute`
+(0–59), `days_mask` (bit 0 = Sunday … bit 6 = Saturday; `127` = every day),
+`portion_grams` (10.0–1000.0), and `enabled`.
+
+### `GET /v1/schedules` (no auth)
+
+Returns the stored schedule list plus clock context:
+
+```json
+{"api_version":"v1","device_id":"<uuid>","schedule_count":2,
+ "time_synced":true,"current_time":"07:30:00","weekday":3,
+ "schedules":[{"id":"...","label":"...","hour":7,"minute":30,
+               "days_mask":127,"portion_grams":50.0,"enabled":true}]}
+```
+
+`current_time`/`weekday` are empty/`-1` while `time_synced` is false.
+
+### `PUT /v1/schedules` (requires `X-Device-Token`)
+
+Replaces the entire schedule list. Body: `{"schedules":[...]}`. All entries
+are validated before persisting — a single invalid field rejects the whole
+request with `400`. On success the device writes NVS and returns `200` with
+the same payload shape as the GET.
+
+### Execution & safety
+
+The scheduler checks once per second and fires at most once per matching
+minute through the same `feed_now` path as manual/cloud commands, so the
+existing interlocks apply: a schedule is skipped (and logged as
+`[SCHED] Skipped`) while the E-stop is latched, a feed or water cycle is
+active, or a hardware fault is latched. `GET /v1/status` (unauthenticated)
+reports `schedule_count` and `last_feed_trigger` (`serial` / `command` /
+`schedule`).
+
+### Mobile app persistence & LAN sync
+
+The Flutter app keeps its own copy of the schedule list (`FeedSchedule`
+model, SharedPreferences keys `feed_schedules_v1` +
+`feed_schedules_pending_sync`) so edits made away from the coop Wi-Fi are
+never lost. `FeedScheduleController` (Riverpod) owns the sync lifecycle:
+
+- **Edit while LIVE** — add/edit/toggle/delete saves locally, then pushes
+  `PUT /v1/schedules` immediately; `hasPendingSync` clears on success.
+- **Edit while offline** — the change persists locally and
+  `hasPendingSync` stays set; the UI shows a "Pending LAN Sync" badge.
+- **LOCAL LIVE (re)connect** — when fresh local telemetry arrives after a
+  disconnect, pending edits are pushed automatically; when nothing is
+  pending, `GET /v1/schedules` runs instead and the device list is imported
+  if local storage is empty (fresh install / re-paired board).
+- **Manual sync** — the Schedules screen exposes a "Sync to ESP32" button
+  that forces a push; failures surface the ESP32's error (e.g. `401`
+  unauthorized token, `400` validation) and keep the pending flag set.
+
+The Home dashboard shows a Feeding Schedules summary card (active count,
+next feed time, sync badge) that opens the full Schedules screen. A warning
+banner appears when the ESP32 reports `time_synced: false`, since NTP time
+is required for schedules to fire.
 
 ---
 

@@ -19,8 +19,11 @@
  *   The onboard blue LED blinks 3 times to confirm standalone (non-USB) boot.
  *
  * SAFETY INTERLOCKS:
- *   - Pump: manual control only (no automatic activation). OFF on reservoir
- *     empty (lockout), or 30 s dry-run timeout if a run is ever started.
+ *   - Pump: dual-float control. P19 (water tray) triggers automatic refill;
+ *     P25 (main reservoir) is the dry-run interlock — reservoir empty forces
+ *     the pump OFF and locks out both auto and manual activation. Manual
+ *     refill is bounded to PUMP_REFILL_DURATION_MS; every run (auto or
+ *     manual) is cut at PUMP_TIMEOUT_MS or when the tray reports full.
  *   - Auger: OFF on bowl reaching TARGET_BOWL_GRAMS or 15 s timeout (empty
  *     hopper / jammed auger protection).
  *   - Both actuators default LOW at every entry point and after E-stop.
@@ -93,9 +96,10 @@ static void wifiGotIpEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
 // 3) ENUMS & PLAIN-DATA SNAPSHOT (state machines stay hardware-only)
 // ============================================================================
 enum WaterState : uint8_t {
-  WATER_IDLE = 0,            // pump off; reservoir monitored only (no auto control)
+  WATER_IDLE = 0,            // pump off; both floats monitored
+  WATER_AUTO_REFILLING,      // P19 tray-low auto refill: pump ON until tray full / P25 empty / 30 s cap
   WATER_REFILLING,           // manual refill via 'w' / refill_water: pump ON for PUMP_REFILL_DURATION_MS
-  WATER_TANK_EMPTY_LOCKOUT,  // reservoir empty -> pump locked out until water returns
+  WATER_TANK_EMPTY_LOCKOUT,  // reservoir (P25) empty -> pump locked out until water returns
   WATER_PUMP_TIMEOUT_FAULT   // 30 s exceeded -> latched fault, requires 'r' reset
 };
 
@@ -120,7 +124,10 @@ enum HopperPhase : uint8_t {
 struct SystemTelemetry {
   FeedState  feedState;
   WaterState waterState;
-  bool       reservoirEmpty;    // debounced: main reservoir has no water
+  bool       reservoirEmpty;    // debounced: main reservoir (P25) has no water
+  bool       trayLow;           // debounced: water tray (P19) is low
+  uint8_t    trayRaw;           // last raw P19 sample (diagnostics)
+  uint8_t    trayDebounced;     // last debounced P19 level (diagnostics)
   float      hopperCm;          // < 0 when no valid ping this cycle
   float      hopperPercent;     // 0..100, or < 0 when no valid reading
   float      bowlGrams;         // last known tare-relative bowl weight
@@ -189,6 +196,7 @@ static bool debounceUpdate(DebouncedInput &in, unsigned long now) {
 HX711 scale;
 
 DebouncedInput floatReservoir = {PIN_FLOAT_RESERVOIR, HIGH, HIGH, 0, 0, FLOAT_DEBOUNCE_MS};
+DebouncedInput floatTray      = {PIN_FLOAT_TRAY,      HIGH, HIGH, 0, 0, FLOAT_DEBOUNCE_MS};
 
 WaterState waterState = WATER_IDLE;
 FeedState  feedState  = FEED_IDLE;
@@ -221,6 +229,12 @@ long          lastScaleRaw      = 0;       // last HX711 raw counts (averaged ov
 uint8_t       hopperLastCycleValid = 0;    // valid pings in the most recent completed hopper cycle
 unsigned long lastHopperWarnMs      = 0;   // last time a hopper warning was printed
 uint8_t       hopperWarnKind        = 0;   // 0=none, 1=partial timeouts, 2=no valid samples
+
+// Onboard schedule state (storage/engine live in section 11i below). Declared
+// here because /telemetry reads them before that section is reached.
+static uint8_t feedScheduleCount    = 0;
+// Last feed trigger source: "none" | "serial" | "command" | "schedule"
+static char    lastFeedTriggerSource[16] = "none";
 
 // Wi-Fi reconnect tracking (prevents WiFi.begin() spam in loop())
 static unsigned long lastWifiAttemptMs = 0;
@@ -354,6 +368,7 @@ static void sendLocalJson(int status, const char* state, const char* id,
                           const char* type, bool executed, const char* reason,
                           bool duplicate = false);
 static bool isLocalRequestAuthorized();
+static void noteFeedTrigger(const char* src);
 static void handlePostCommand();
 static void handleGetCommand();
 static void handleQueuedCommand(const CommandMsg& msg);
@@ -370,6 +385,9 @@ static void persistLocalToken();
 static void generateLocalTokenHex();
 static bool supabaseSyncDeviceEndpoint();
 static void handlePair();
+static void handleGetSchedules();
+static void handlePutSchedules();
+static void handleStatus();
 static void handleHealth();
 static void handleTelemetry();
 static void handleNotFound();
@@ -390,9 +408,22 @@ static void setAuger(bool on) { digitalWrite(PIN_AUGER, on ? HIGH : LOW); }
 static const char* waterStateName(WaterState s) {
   switch (s) {
     case WATER_IDLE:               return "IDLE";
+    case WATER_AUTO_REFILLING:     return "AUTO_REFILLING";
     case WATER_REFILLING:          return "REFILLING";
     case WATER_TANK_EMPTY_LOCKOUT: return "TANK_EMPTY_LOCKOUT";
     case WATER_PUMP_TIMEOUT_FAULT: return "PUMP_TIMEOUT_FAULT";
+    default:                       return "?";
+  }
+}
+
+// Pump operating mode for diagnostics / telemetry (water_mode field).
+static const char* waterModeName(WaterState s) {
+  switch (s) {
+    case WATER_IDLE:               return "IDLE";
+    case WATER_AUTO_REFILLING:     return "AUTO_REFILL";
+    case WATER_REFILLING:          return "MANUAL_REFILL";
+    case WATER_TANK_EMPTY_LOCKOUT: return "RESERVOIR_LOCKOUT";
+    case WATER_PUMP_TIMEOUT_FAULT: return "FAULT";
     default:                       return "?";
   }
 }
@@ -406,10 +437,15 @@ static const char* feedStateName(FeedState s) {
   }
 }
 
-// Single retained float switch (P25) monitors the MAIN RESERVOIR only:
-// WATER_AVAILABLE (pin HIGH) vs RESERVOIR_EMPTY (pin LOW, debounced).
-// It never activates the pump — it is a monitoring + pump-safety input only.
+// Float switches (both INPUT_PULLUP hinged levers, FLOAT_ACTIVE_STATE=LOW
+// when no water / lever hanging straight, closed to GND):
+//   P25 main reservoir — WATER_AVAILABLE (pin HIGH, lever angled up by
+//       water, switch open) vs RESERVOIR_EMPTY (pin LOW, debounced). Safety
+//       monitor / dry-run interlock only.
+//   P19 water tray — WATER_AVAILABLE (pin HIGH) vs TRAY_LOW (pin LOW,
+//       debounced). Automatic refill trigger for the R385 pump.
 static bool reservoirIsEmpty() { return floatReservoir.stableState == FLOAT_RESERVOIR_EMPTY_STATE; }
+static bool trayIsLow()         { return floatTray.stableState == FLOAT_TRAY_LOW_STATE; }
 
 static float hopperPercentFromCm(float cm) {
   // HOPPER_EMPTY_CM (far) -> 0 %, HOPPER_FULL_CM (near) -> 100 %. Clamped.
@@ -483,13 +519,16 @@ static void finishHopperCycle(unsigned long now) {
 }
 
 // ============================================================================
-// 8) WATER MONITORING / PUMP SAFETY STATE MACHINE
-//    The pump is MANUAL-ONLY: no automatic path commands it ON. Manual refill
-//    ('w' bench key or refill_water command) enters WATER_REFILLING for a
-//    bounded PUMP_REFILL_DURATION_MS cycle; the 30 s dry-run timeout and
-//    reservoir-empty shutdown stay armed for every entry.
-//    IDLE -> (reservoir empty) -> TANK_EMPTY_LOCKOUT -> (water returns) -> IDLE
-//    IDLE -> (manual refill) -> REFILLING -> (5 s done | dry | 30 s fault) -> IDLE/LOCKOUT/FAULT
+// 8) DUAL-FLOAT WATER PUMP STATE MACHINE
+//    P19 (water tray) is the refill trigger; P25 (main reservoir) is the
+//    dry-run safety interlock. Both floats use the same debounced stable
+//    state, so ripples/vibration cannot chatter the MOSFET.
+//
+//    IDLE -> (P19 tray low, P25 has water) -> AUTO_REFILLING
+//    AUTO_REFILLING -> (P19 full | P25 empty | 30 s cap) -> IDLE/LOCKOUT/FAULT
+//    IDLE -> (manual refill 'w'/refill_water) -> REFILLING (bounded 5 s,
+//             same P19-full / P25-empty / 30 s protections)
+//    any pumping state -> (P25 empty) -> TANK_EMPTY_LOCKOUT -> (water) -> IDLE
 // ============================================================================
 static void enterWaterLockout() {
   setPump(false);
@@ -497,30 +536,60 @@ static void enterWaterLockout() {
   Serial.println("[WATER - ReservoirFloat(P25)] Main Water Reservoir EMPTY -> TANK_EMPTY_LOCKOUT (R385 Water Pump P13 locked OFF)");
 }
 
-static void updateWaterStateMachine(unsigned long now) {
-  // 1) Debounce the single reservoir float — every decision uses stable state.
-  debounceUpdate(floatReservoir, now);
+static void enterPumpTimeoutFault(const char* context) {
+  setPump(false);
+  waterState = WATER_PUMP_TIMEOUT_FAULT;
+  Serial.printf("[WATER - R385 Pump(P13)] %s 30 s dry-run safety timeout -> PUMP_TIMEOUT_FAULT (latched; press 'r' to reset)\n", context);
+}
 
-  const bool empty = reservoirIsEmpty();
+static void updateWaterStateMachine(unsigned long now) {
+  // 1) Debounce BOTH floats — every decision uses stable state only.
+  debounceUpdate(floatReservoir, now);
+  debounceUpdate(floatTray, now);
+
+  const bool reservoirEmpty = reservoirIsEmpty();
+  const bool trayLow         = trayIsLow();
+  const bool trayFull        = !trayLow;   // P19 back to WATER_AVAILABLE = full
 
   switch (waterState) {
     case WATER_IDLE:
-      setPump(false);                      // pump stays OFF unless manually commanded (future stage)
-      if (empty) {
+      setPump(false);
+      if (reservoirEmpty) {
         enterWaterLockout();               // reservoir empty -> pump locked out
+      } else if (trayLow && !estopLatched) {
+        // Automatic tray refill: P19 low + P25 confirms water available.
+        pumpStartMs = now;
+        waterState  = WATER_AUTO_REFILLING;
+        setPump(true);
+        Serial.println("[WATER - TrayFloat(P19)] Water Tray LOW -> AUTO_REFILL (R385 Pump P13 ON)");
+      }
+      break;
+
+    case WATER_AUTO_REFILLING:
+      // Highest priority: reservoir ran dry mid-cycle -> immediate lockout.
+      if (reservoirEmpty) {
+        enterWaterLockout();
+      } else if (trayFull) {
+        // P19 debounced back to water-available -> immediate shutoff.
+        setPump(false);
+        waterState = WATER_IDLE;
+        Serial.println("[WATER - TrayFloat(P19)] Water Tray full -> AUTO_REFILL complete, pump OFF");
+      } else if ((now - pumpStartMs) >= PUMP_TIMEOUT_MS) {
+        enterPumpTimeoutFault("auto-refill");
       }
       break;
 
     case WATER_REFILLING:
-      // Manual refill (future/command path enters it via requestWaterRefill).
-      // Highest priority: reservoir ran dry mid-cycle -> immediate lockout.
-      if (empty) {
+      // Manual refill ('w' bench key / refill_water command).
+      if (reservoirEmpty) {
         enterWaterLockout();               // reservoir ran dry while pump was on
-      } else if ((now - pumpStartMs) >= PUMP_TIMEOUT_MS) {
-        // Hard 30 s dry-run watchdog ceiling -> latched fault, 'r' to reset.
+      } else if (trayFull) {
+        // P19 full shutoff applies to manual cycles too.
         setPump(false);
-        waterState = WATER_PUMP_TIMEOUT_FAULT;
-        Serial.println("[WATER - R385 Pump(P13)] 30 s dry-run safety timeout -> PUMP_TIMEOUT_FAULT (latched; press 'r' to reset)");
+        waterState = WATER_IDLE;
+        Serial.println("[WATER - TrayFloat(P19)] Water Tray full during manual refill -> pump OFF");
+      } else if ((now - pumpStartMs) >= PUMP_TIMEOUT_MS) {
+        enterPumpTimeoutFault("manual refill");
       } else if ((now - pumpStartMs) >= PUMP_REFILL_DURATION_MS) {
         // Bounded 5 s manual refill cycle complete -> back to monitoring IDLE.
         setPump(false);
@@ -531,7 +600,7 @@ static void updateWaterStateMachine(unsigned long now) {
 
     case WATER_TANK_EMPTY_LOCKOUT:
       setPump(false);                      // hard guarantee: pump stays off
-      if (!empty) {
+      if (!reservoirEmpty) {
         waterState = WATER_IDLE;           // reservoir refilled -> re-evaluate on next pass
         Serial.println("[WATER - ReservoirFloat(P25)] Main Water Reservoir has water again -> lockout cleared, back to IDLE");
       }
@@ -651,6 +720,9 @@ static SystemTelemetry buildTelemetry() {
   t.feedState     = feedState;
   t.waterState    = waterState;
   t.reservoirEmpty = reservoirIsEmpty();
+  t.trayLow        = trayIsLow();
+  t.trayRaw        = floatTray.lastRaw;
+  t.trayDebounced  = floatTray.stableState;
   t.hopperCm      = hopperCm;
   t.hopperPercent = hopperPercent;
   t.bowlGrams     = bowlGrams;
@@ -707,14 +779,22 @@ static void supabasePushTelemetry(const SystemTelemetry& t, bool quiet) {
   else if (t.hopperPercent <= 33.0f) hopperStatus = "low";
   else hopperStatus = "full";
 
-  // Reservoir float (P25) is the ONLY float switch: empty -> "low" (closest
-  // existing schema value; a dedicated available/empty enum needs a migration).
+  // Reservoir float (P25): empty -> "low" (closest existing schema value).
   const char* reservoirStatus = t.reservoirEmpty ? "low" : "ok";
 
+  // Water tray float (P19): low -> "low"; the legacy trough_* columns are
+  // repurposed for the tray (NOT NULL in the schema, now genuinely driven).
+  const char* trayStatus = t.trayLow ? "low" : "ok";
+
   const char* systemState;
-  if (t.feedState == FEED_DISPENSING) systemState = "feeding";
-  else if (t.waterState == WATER_REFILLING) systemState = "refilling";
-  else systemState = "idle";   // pump is manual-only; no other refill state occurs
+  if (t.feedState == FEED_DISPENSING) {
+    systemState = "feeding";
+  } else if (t.waterState == WATER_REFILLING ||
+             t.waterState == WATER_AUTO_REFILLING) {
+    systemState = "refilling";
+  } else {
+    systemState = "idle";
+  }
 
   JsonDocument doc;
   doc["feed_weight_g"]    = (int)t.bowlGrams;
@@ -724,10 +804,12 @@ static void supabasePushTelemetry(const SystemTelemetry& t, bool quiet) {
   doc["reservoir_dry"]    = t.reservoirEmpty;
   doc["hopper_status"]    = hopperStatus;
   doc["reservoir_status"] = reservoirStatus;
-  // NOTE: trough_low / trough_status intentionally omitted — the trough float
-  // switch (P19) is removed. The schema columns are NOT NULL, so the row keeps
-  // its last-written values until a migration drops/repurposes them; clients
-  // must ignore trough fields (documented limitation, no fabricated values).
+  doc["trough_low"]       = t.trayLow;
+  doc["trough_status"]    = trayStatus;
+  doc["tray_water_available"]  = !t.trayLow;
+  doc["tray_float_raw"]        = (int)t.trayRaw;
+  doc["tray_float_debounced"]  = (int)t.trayDebounced;
+  doc["water_mode"]            = waterModeName(t.waterState);
   doc["system_state"]     = systemState;
   time_t t_now = time(nullptr);
 struct tm timeinfo;
@@ -788,9 +870,10 @@ static bool requestFeed(char* reason, size_t reasonLen) {
 }
 
 // Request a manual water refill. Same guard style as requestFeed(): reject
-// while locked out, faulted, E-stopped, or already refilling; otherwise arm
-// the bounded 5 s refill cycle inside WATER_REFILLING (30 s dry-run ceiling
-// and reservoir-empty shutdown remain armed in the state machine).
+// while E-stopped, locked out (P25 empty), faulted, already refilling, or
+// while the tray (P19) already reports water available; otherwise arm the
+// bounded 5 s refill cycle inside WATER_REFILLING — the P19 full shutoff,
+// P25 dry-run interlock, and 30 s timeout ceiling all stay armed.
 static bool requestWaterRefill(char* reason, size_t reasonLen) {
   if (estopLatched) {
     snprintf(reason, reasonLen, "rejected: emergency stop active");
@@ -804,8 +887,12 @@ static bool requestWaterRefill(char* reason, size_t reasonLen) {
     snprintf(reason, reasonLen, "rejected: pump timeout fault active");
     return false;
   }
-  if (waterState == WATER_REFILLING) {
+  if (waterState == WATER_REFILLING || waterState == WATER_AUTO_REFILLING) {
     snprintf(reason, reasonLen, "rejected: water refill already in progress");
+    return false;
+  }
+  if (!trayIsLow()) {
+    snprintf(reason, reasonLen, "rejected: water tray already has water");
     return false;
   }
   pumpStartMs = millis();
@@ -821,7 +908,9 @@ static bool requestWaterRefill(char* reason, size_t reasonLen) {
 // completion of e.g. the auger run). reason is always populated.
 static bool executeCommandType(const char* type, char* reason, size_t reasonLen) {
   if (strcmp(type, "feed_now") == 0) {
-    return requestFeed(reason, reasonLen);
+    const bool ok = requestFeed(reason, reasonLen);
+    if (ok) noteFeedTrigger("command");
+    return ok;
   } else if (strcmp(type, "refill_water") == 0) {
     return requestWaterRefill(reason, reasonLen);
   } else if (strcmp(type, "emergency_stop") == 0) {
@@ -1950,6 +2039,8 @@ static void handleTelemetry() {
   doc["firmware"]    = FIRMWARE_VERSION;
   doc["uptime_ms"]   = now;
   doc["time_synced"] = (time(nullptr) > 1700000000);
+  doc["schedule_count"]    = feedScheduleCount;
+  doc["last_feed_trigger"] = lastFeedTriggerSource;
 
   JsonObject wifi = doc["wifi"].to<JsonObject>();
   wifi["connected"] = wifiUp;
@@ -1988,7 +2079,7 @@ static void handleTelemetry() {
     h["cycle_age_ms"]  = cycleAge;
   }
 
-  // --- Main reservoir float switch (P25) — the only float input ---
+  // --- Main reservoir float switch (P25) — dry-run safety interlock ---
   {
     JsonObject r = doc["reservoir"].to<JsonObject>();
     r["pin"]        = PIN_FLOAT_RESERVOIR;
@@ -1997,11 +2088,26 @@ static void handleTelemetry() {
     r["state"]      = reservoirIsEmpty() ? "RESERVOIR_EMPTY" : "WATER_AVAILABLE";
   }
 
+  // --- Water tray float switch (P19) — automatic refill trigger ---
+  {
+    JsonObject tr = doc["tray"].to<JsonObject>();
+    tr["pin"]        = PIN_FLOAT_TRAY;
+    tr["raw"]        = (int)floatTray.lastRaw;              // 0 = LOW, 1 = HIGH
+    tr["debounced"]  = (int)floatTray.stableState;
+    tr["state"]      = trayIsLow() ? "TRAY_LOW" : "WATER_AVAILABLE";
+  }
+  // Flat aliases for cloud/device_state parity and simple clients.
+  doc["tray_water_available"] = !trayIsLow();
+  doc["tray_float_raw"]       = (int)floatTray.lastRaw;
+  doc["tray_float_debounced"] = (int)floatTray.stableState;
+  doc["water_mode"]           = waterModeName(waterState);
+
   // --- Actuators: commanded GPIO output state only (NOT mechanical proof) ---
   {
     JsonObject p = doc["pump"].to<JsonObject>();
     p["output"]        = digitalRead(PIN_PUMP) ? "ON" : "OFF";   // commanded latch
     p["firmware_state"] = waterStateName(waterState);
+    p["mode"]          = waterModeName(waterState);
     p["lockout"]       = (waterState == WATER_TANK_EMPTY_LOCKOUT);
     p["fault"]         = (waterState == WATER_PUMP_TIMEOUT_FAULT);
   }
@@ -2118,6 +2224,408 @@ static void handleGetCommand() {
 }
 
 // ============================================================================
+// 11i) ONBOARD FEEDING SCHEDULES (NVS "coopsched") + NTP-DRIVEN SCHEDULER
+//     Schedules persist in NVS and fire on the ESP32's own NTP-synced clock
+//     (UTC+8), so timed feedings run with the phone app disconnected.
+// ============================================================================
+
+struct FeedSchedule {
+  char     id[SCHEDULE_ID_MAX_LEN + 1];      // max 36 chars + NUL
+  char     label[SCHEDULE_LABEL_MAX_LEN + 1]; // max 32 chars + NUL
+  uint8_t  hour;                             // 0-23 (Philippine local time)
+  uint8_t  minute;                           // 0-59
+  uint8_t  days_mask;                        // bit0=Sun .. bit6=Sat (127 = daily)
+  float    portion_grams;                    // 10.0 - 1000.0
+  bool     enabled;
+};
+
+static FeedSchedule  feedSchedules[MAX_FEED_SCHEDULES];
+static bool          feedSchedulesLoaded = false;
+static Preferences   schedulePrefs;
+
+// One schedule fires at most once per wall-clock minute; the key is derived
+// from the synced tm struct so it survives reboots and wraparounds.
+static uint32_t      lastTriggeredMinuteKey = 0;
+static unsigned long lastSchedTickMs        = 0;
+
+static void noteFeedTrigger(const char* src) {
+  strncpy(lastFeedTriggerSource, src, sizeof(lastFeedTriggerSource) - 1);
+  lastFeedTriggerSource[sizeof(lastFeedTriggerSource) - 1] = '\0';
+}
+
+// True once NTP has produced a believable epoch (> 2023-11-14). Same
+// threshold used by /health and /telemetry for their time_synced flag.
+static bool timeIsSynced() {
+  return time(nullptr) > 1700000000;
+}
+
+// Read the current Philippine-local wall clock. Returns false when the clock
+// is not synced or getLocalTime() cannot produce a valid tm — callers must
+// treat that as "scheduler idle", never as midnight.
+static bool getLocalClock(int& hour, int& minute, int& second, int& wday,
+                          uint32_t& minuteKey) {
+  if (!timeIsSynced()) return false;
+  struct tm ti;
+  if (!getLocalTime(&ti)) return false;
+  hour   = ti.tm_hour;
+  minute = ti.tm_min;
+  second = ti.tm_sec;
+  wday   = ti.tm_wday;                    // 0 = Sunday .. 6 = Saturday
+  // Unique per-minute key across years: (year*366 + yday) days * 1440 + tod.
+  minuteKey = ((uint32_t)ti.tm_year * 366u + (uint32_t)ti.tm_yday) * 1440u
+            + (uint32_t)ti.tm_hour * 60u + (uint32_t)ti.tm_min;
+  return true;
+}
+
+static bool feedScheduleValid(const FeedSchedule& s) {
+  if (s.id[0] == '\0') return false;
+  if (s.hour > 23 || s.minute > 59) return false;
+  if (s.days_mask == 0 || s.days_mask > 127) return false;
+  if (!isfinite(s.portion_grams) ||
+      s.portion_grams < SCHEDULE_MIN_PORTION_G ||
+      s.portion_grams > SCHEDULE_MAX_PORTION_G) return false;
+  return true;
+}
+
+// Persist the schedule list to NVS namespace "coopsched". Same fail-closed
+// policy as the command journal: when the default-NVS guard tripped at boot,
+// nothing is written. Returns true only when NVS accepted the full blob.
+static bool storeFeedSchedules(const FeedSchedule* list, uint8_t count) {
+  NvsGuardStatus nvsGuard;
+  nvsGuardGetStatus(&nvsGuard);
+  if (nvsGuard.initFailed) {
+    Serial.println("[SCHED] FAULT: default NVS init failed - schedule storage DISABLED");
+    return false;
+  }
+  if (!schedulePrefs.begin("coopsched", false)) {
+    Serial.println("[SCHED] FAULT: Preferences.begin(\"coopsched\") failed");
+    return false;
+  }
+  const size_t blobBytes = (size_t)count * sizeof(FeedSchedule);
+  const bool ok =
+      schedulePrefs.putUChar("count", count) == 1 &&
+      schedulePrefs.putBytes("sched", list, blobBytes) == blobBytes;
+  schedulePrefs.end();
+  if (!ok) {
+    Serial.println("[SCHED] NVS write FAILED - schedules kept in RAM only");
+  }
+  return ok;
+}
+
+// Load schedules from NVS at boot. Invalid/corrupt entries are dropped
+// individually so one bad row cannot take down the whole schedule set.
+static void loadFeedSchedules() {
+  memset(feedSchedules, 0, sizeof(feedSchedules));
+  feedScheduleCount   = 0;
+  feedSchedulesLoaded = false;
+
+  NvsGuardStatus nvsGuard;
+  nvsGuardGetStatus(&nvsGuard);
+  if (nvsGuard.initFailed) {
+    Serial.println("[SCHED] FAULT: default NVS init failed - schedules DISABLED, storage untouched");
+    return;
+  }
+  if (!schedulePrefs.begin("coopsched", true)) {
+    Serial.println("[SCHED] FAULT: Preferences.begin(\"coopsched\") read failed - starting empty");
+    feedSchedulesLoaded = true;
+    return;
+  }
+  const uint8_t count = schedulePrefs.getUChar("count", 0);
+  const size_t   bytes = schedulePrefs.getBytesLength("sched");
+  if (count == 0) {
+    schedulePrefs.end();
+    feedSchedulesLoaded = true;
+    Serial.println("[SCHED] No stored schedules - starting empty (healthy NVS)");
+    return;
+  }
+  if (count > MAX_FEED_SCHEDULES || bytes != (size_t)count * sizeof(FeedSchedule)) {
+    schedulePrefs.end();
+    feedSchedulesLoaded = true;
+    Serial.printf("[SCHED] Corrupt schedule blob (count=%u, bytes=%u) - starting empty\n",
+                  (unsigned)count, (unsigned)bytes);
+    return;
+  }
+
+  FeedSchedule tmp[MAX_FEED_SCHEDULES];
+  const size_t got = schedulePrefs.getBytes("sched", tmp, bytes);
+  schedulePrefs.end();
+  if (got != bytes) {
+    feedSchedulesLoaded = true;
+    Serial.println("[SCHED] NVS read FAILED - starting empty");
+    return;
+  }
+
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < count; i++) {
+    // Force NUL termination in case the blob was written by other firmware.
+    tmp[i].id[SCHEDULE_ID_MAX_LEN]     = '\0';
+    tmp[i].label[SCHEDULE_LABEL_MAX_LEN] = '\0';
+    if (feedScheduleValid(tmp[i])) {
+      feedSchedules[kept++] = tmp[i];
+    } else {
+      Serial.printf("[SCHED] Dropped invalid stored schedule %u (id=\"%s\")\n",
+                    (unsigned)i, tmp[i].id);
+    }
+  }
+  feedScheduleCount   = kept;
+  feedSchedulesLoaded = true;
+  Serial.printf("[SCHED] Loaded %u/%u feeding schedules from NVS\n",
+                (unsigned)kept, (unsigned)count);
+}
+
+// --- JSON helpers -----------------------------------------------------------
+
+static void addSchedulesToJson(JsonDocument& doc) {
+  JsonArray arr = doc["schedules"].to<JsonArray>();
+  for (uint8_t i = 0; i < feedScheduleCount; i++) {
+    const FeedSchedule& s = feedSchedules[i];
+    JsonObject o = arr.add<JsonObject>();
+    o["id"]            = s.id;
+    o["label"]         = s.label;
+    o["hour"]          = (int)s.hour;
+    o["minute"]        = (int)s.minute;
+    o["days_mask"]     = (int)s.days_mask;
+    o["portion_grams"] = (double)s.portion_grams;
+    o["enabled"]       = s.enabled;
+  }
+}
+
+// Shared response body for GET /v1/schedules and PUT /v1/schedules.
+static void sendSchedulesPayload(int status) {
+  JsonDocument doc;
+  doc["api_version"]    = "v1";
+  doc["device_id"]      = DEVICE_ID;
+  doc["schedule_count"] = feedScheduleCount;
+
+  int hour, minute, second, wday;
+  uint32_t minuteKey;
+  const bool synced = getLocalClock(hour, minute, second, wday, minuteKey);
+  doc["time_synced"] = synced;
+  if (synced) {
+    char tbuf[12];
+    snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d", hour, minute, second);
+    doc["current_time"] = tbuf;
+    doc["weekday"]      = wday;
+  } else {
+    doc["current_time"] = "";
+    doc["weekday"]      = -1;
+  }
+
+  addSchedulesToJson(doc);
+  String out;
+  serializeJson(doc, out);
+  httpServer.send(status, "application/json", out);
+}
+
+// GET /v1/schedules — unauthenticated read (same posture as /health).
+static void handleGetSchedules() {
+  sendSchedulesPayload(200);
+}
+
+// PUT /v1/schedules — replaces the whole schedule list. Requires the
+// X-Device-Token header; the body is {"schedules":[{...}, ...]}.
+static void handlePutSchedules() {
+  if (!isLocalRequestAuthorized()) return;
+
+  String body = httpServer.arg("plain");
+  if (body.length() == 0 && httpServer.client().available() > 0) {
+    while (httpServer.client().available()) {
+      body += (char)httpServer.client().read();
+      if (body.length() > 4096) break;
+    }
+  }
+  if (body.length() > 4096) {
+    httpServer.send(413, "application/json", "{\"error\":\"payload_too_large\"}");
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) {
+    httpServer.send(400, "application/json", "{\"error\":\"invalid_json\"}");
+    return;
+  }
+  JsonArray arr = doc["schedules"];
+  if (arr.isNull()) {
+    httpServer.send(400, "application/json", "{\"error\":\"missing_schedules\"}");
+    return;
+  }
+  if (arr.size() > MAX_FEED_SCHEDULES) {
+    httpServer.send(400, "application/json", "{\"error\":\"too_many_schedules\"}");
+    return;
+  }
+
+  // Validate the ENTIRE payload into a temporary list first — a single bad
+  // entry rejects the whole PUT so NVS and RAM never hold a half-written set.
+  FeedSchedule tmp[MAX_FEED_SCHEDULES];
+  memset(tmp, 0, sizeof(tmp));
+  const uint8_t count = (uint8_t)arr.size();
+  for (uint8_t i = 0; i < count; i++) {
+    if (!arr[i].is<JsonObject>()) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_schedule\"}");
+      return;
+    }
+    JsonObject e = arr[i];
+    FeedSchedule& s = tmp[i];
+
+    if (!e["id"].is<const char*>()) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_id\"}");
+      return;
+    }
+    const char* id = e["id"];
+    const size_t idLen = strlen(id);
+    if (idLen == 0 || idLen > SCHEDULE_ID_MAX_LEN) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_id\"}");
+      return;
+    }
+    strncpy(s.id, id, sizeof(s.id) - 1);
+
+    if (e["label"].is<const char*>()) {
+      const char* label = e["label"];
+      if (strlen(label) > SCHEDULE_LABEL_MAX_LEN) {
+        httpServer.send(400, "application/json", "{\"error\":\"invalid_label\"}");
+        return;
+      }
+      strncpy(s.label, label, sizeof(s.label) - 1);
+    }
+
+    if (!e["hour"].is<int>() || !e["minute"].is<int>() ||
+        !e["days_mask"].is<int>()) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_time_fields\"}");
+      return;
+    }
+    const int hour   = e["hour"];
+    const int minute = e["minute"];
+    const int mask   = e["days_mask"];
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+        mask < 1 || mask > 127) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_time_fields\"}");
+      return;
+    }
+    s.hour       = (uint8_t)hour;
+    s.minute     = (uint8_t)minute;
+    s.days_mask  = (uint8_t)mask;
+
+    JsonVariant portionVar = e["portion_grams"];
+    if (portionVar.isNull() || portionVar.is<const char*>() ||
+        portionVar.is<bool>()) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_portion_grams\"}");
+      return;
+    }
+    s.portion_grams = portionVar.as<float>();
+    if (!isfinite(s.portion_grams) ||
+        s.portion_grams < SCHEDULE_MIN_PORTION_G ||
+        s.portion_grams > SCHEDULE_MAX_PORTION_G) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_portion_grams\"}");
+      return;
+    }
+
+    if (e["enabled"].is<bool>()) {
+      s.enabled = e["enabled"];
+    } else if (e["enabled"].isNull()) {
+      s.enabled = true;   // default: enabled when the field is omitted
+    } else {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_enabled\"}");
+      return;
+    }
+
+    if (!feedScheduleValid(s)) {
+      httpServer.send(400, "application/json", "{\"error\":\"invalid_schedule\"}");
+      return;
+    }
+  }
+
+  if (!storeFeedSchedules(tmp, count)) {
+    httpServer.send(500, "application/json", "{\"error\":\"storage_error\"}");
+    return;
+  }
+  memcpy(feedSchedules, tmp, sizeof(tmp));
+  feedScheduleCount   = count;
+  feedSchedulesLoaded = true;
+  Serial.printf("[SCHED] Schedule list updated via PUT /v1/schedules (%u entries)\n",
+                (unsigned)count);
+
+  sendSchedulesPayload(200);
+}
+
+// GET /v1/status — unauthenticated coarse status (like /health) plus the
+// schedule count and last feed trigger source.
+static void handleStatus() {
+  JsonDocument doc;
+  doc["api_version"]        = "v1";
+  doc["device_id"]          = DEVICE_ID;
+  doc["firmware"]           = FIRMWARE_VERSION;
+  doc["uptime_s"]           = (uint32_t)(millis() / 1000UL);
+  doc["time_synced"]        = timeIsSynced();
+  doc["wifi"]               = (WiFi.status() == WL_CONNECTED) ? "connected" : "disconnected";
+  doc["schedule_count"]     = feedScheduleCount;
+  doc["feed_state"]         = feedStateName(feedState);
+  doc["water_state"]        = waterStateName(waterState);
+  doc["estop"]              = estopLatched;
+  doc["last_feed_trigger"]  = lastFeedTriggerSource;
+
+  String out;
+  serializeJson(doc, out);
+  httpServer.send(200, "application/json", out);
+}
+
+// --- Scheduler execution -----------------------------------------------------
+
+// Fire one matched schedule through the same feed_now path (requestFeed ->
+// feedRequested -> FEED_DISPENSING) so every existing safety interlock still
+// applies. lastTriggeredMinuteKey is claimed BEFORE the interlock checks so a
+// skipped schedule cannot re-fire within the same minute.
+static void fireScheduledFeed(const FeedSchedule& s, uint32_t minuteKey) {
+  lastTriggeredMinuteKey = minuteKey;
+
+  const char* skip = nullptr;
+  char skipBuf[80];
+  if (estopLatched) {
+    skip = "e-stop latched";
+  } else if (feedState != FEED_IDLE) {
+    skip = "feed cycle active or fault";
+  } else if (waterState != WATER_IDLE) {
+    skip = "water cycle active or fault";
+  } else {
+    char reason[64];
+    if (requestFeed(reason, sizeof(reason))) {
+      noteFeedTrigger("schedule");
+      Serial.printf("[SCHED] Triggered schedule %s (%s) - %.1f g portion\n",
+                    s.id, s.label[0] != '\0' ? s.label : "-",
+                    (double)s.portion_grams);
+      return;
+    }
+    snprintf(skipBuf, sizeof(skipBuf), "%s", reason);
+    skip = skipBuf;
+  }
+  Serial.printf("[SCHED] Skipped schedule %s (%s)\n", s.id, skip);
+}
+
+// Called once per loop() pass; internally throttled to 1 Hz and gated on the
+// NTP-synced clock. Never blocks — getLocalTime(0) only reads cached time.
+static void updateFeedScheduler(unsigned long now) {
+  if (!feedSchedulesLoaded || feedScheduleCount == 0) {
+    lastSchedTickMs = now;
+    return;
+  }
+  if (now - lastSchedTickMs < 1000UL) return;   // check once per second
+  lastSchedTickMs = now;
+
+  int hour, minute, second, wday;
+  uint32_t minuteKey;
+  if (!getLocalClock(hour, minute, second, wday, minuteKey)) return;
+  if (minuteKey == lastTriggeredMinuteKey) return;   // already fired this minute
+
+  for (uint8_t i = 0; i < feedScheduleCount; i++) {
+    const FeedSchedule& s = feedSchedules[i];
+    if (!s.enabled) continue;
+    if (s.hour != hour || s.minute != minute) continue;
+    if (((s.days_mask >> wday) & 0x01) == 0) continue;
+    fireScheduledFeed(s, minuteKey);
+    return;   // at most one scheduled feed per minute
+  }
+}
+
+// ============================================================================
 // 12) LED FEEDBACK (non-blocking)
 // ============================================================================
 static void updateStatusLed(unsigned long now) {
@@ -2125,6 +2633,7 @@ static void updateStatusLed(unsigned long now) {
                      (waterState == WATER_TANK_EMPTY_LOCKOUT)  ||
                      (feedState  == FEED_TIMEOUT_FAULT);
   const bool busy  = (waterState == WATER_REFILLING) ||
+                     (waterState == WATER_AUTO_REFILLING) ||
                      (feedState  == FEED_DISPENSING);
 
   if (fault) {
@@ -2160,10 +2669,11 @@ static void printStatusLine(unsigned long now) {
   // state machines actually act on.
   // Suppress STATUS line in BARE_BOARD_CLOUD_TEST mode for quiet logs
   if (!(BARE_BOARD_CLOUD_TEST == 1)) {
-    Serial.printf("[STATUS] Auger(P14):%s | Pump(P13):%s | ReservoirFloat(P25):%s | HopperHCSR04(P27/26):%s | BowlHX711(P16/4):%.1fg\n",
+    Serial.printf("[STATUS] Auger(P14):%s | Pump(P13):%s | ReservoirFloat(P25):%s | TrayFloat(P19):%s | HopperHCSR04(P27/26):%s | BowlHX711(P16/4):%.1fg\n",
                 feedStateName(t.feedState),
                 waterStateName(t.waterState),
                 t.reservoirEmpty ? "LOW[EMPTY]"     : "HIGH[WATER]",
+                t.trayLow ? "LOW[REFILL]" : "HIGH[FULL]",
                 hopperBuf,
                 t.bowlGrams);
 }
@@ -2228,13 +2738,20 @@ static void printDiagnostics(unsigned long now, bool force) {
   Serial.printf("[DIAG] ReservoirFloat(P25): raw=%s debounced=%s -> %s\n",
                 floatReservoir.lastRaw == LOW ? "LOW" : "HIGH",
                 floatReservoir.stableState == LOW ? "LOW" : "HIGH",
-                reservoirIsEmpty() ? "RESERVOIR EMPTY (pump locked out)" : "WATER AVAILABLE");
+                reservoirIsEmpty() ? "NO WATER / RESERVOIR EMPTY (pump locked out)" : "WATER AVAILABLE");
+
+  // --- Water tray float switch (P19): raw pin level + debounced state + meaning ---
+  Serial.printf("[DIAG] TrayFloat(P19): raw=%s debounced=%s -> %s\n",
+                floatTray.lastRaw == LOW ? "LOW" : "HIGH",
+                floatTray.stableState == LOW ? "LOW" : "HIGH",
+                trayIsLow() ? "LOW WATER (auto-refill armed)" : "WATER AVAILABLE");
 
   // --- Actuators: commanded GPIO output state only (not mechanical proof) ---
   Serial.println("[DIAG] ACTUATORS - commanded output state (GPIO latch, not mechanical confirmation):");
-  Serial.printf("[DIAG]   R385 Pump(P13): GPIO %s | water=%s%s\n",
+  Serial.printf("[DIAG]   R385 Pump(P13): GPIO %s | water=%s mode=%s%s\n",
                 digitalRead(PIN_PUMP) ? "HIGH/ON" : "LOW/OFF",
                 waterStateName(waterState),
+                waterModeName(waterState),
                 waterState == WATER_TANK_EMPTY_LOCKOUT ? " (lockout)" : "");
   Serial.printf("[DIAG]   SGM37 Auger(P14): GPIO %s | feed=%s\n",
                 digitalRead(PIN_AUGER) ? "HIGH/ON" : "LOW/OFF",
@@ -2323,6 +2840,7 @@ static void handleSerialCommands() {
       case 'f': { // manual dispense — same guard path as cloud/local commands
         char reason[64];
         if (requestFeed(reason, sizeof(reason))) {
+          noteFeedTrigger("serial");
           Serial.printf("[CMD] 'f' -> ACCEPTED (%s)\n", reason);
         } else {
           Serial.printf("[CMD] 'f' -> REJECTED: %s\n", reason);
@@ -2408,6 +2926,7 @@ void setup() {
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, LOW);
   pinMode(PIN_FLOAT_RESERVOIR, INPUT_PULLUP);
+  pinMode(PIN_FLOAT_TRAY, INPUT_PULLUP);
 
   // --- Ultrasonic ---
   pinMode(PIN_TRIG, OUTPUT);
@@ -2422,8 +2941,8 @@ void setup() {
   Serial.println(" Automated Poultry Feed & Water System");
   Serial.println(" HiLetgo ESP-32S V1.1 | Step 1: local/standalone");
   Serial.println("==============================================");
-  Serial.println("subsystems: Main Water Reservoir float (P25, monitor+safety only) | Feed Hopper (HCSR04 P27/P26) | Feed Bowl (BowlHX711 P16/P4)");
-  Serial.println("actuators:  R385 Water Pump P13 (MANUAL ONLY - no auto activation) | SGM37 Feed Auger P14 | FLOAT_ACTIVE_STATE=LOW");
+  Serial.println("subsystems: Main Water Reservoir float (P25, safety interlock) | Water Tray float (P19, auto-refill trigger) | Feed Hopper (HCSR04 P27/P26) | Feed Bowl (BowlHX711 P16/P4)");
+  Serial.println("actuators:  R385 Water Pump P13 (AUTO tray refill + manual, P25/P19 guarded, 30 s cutoff) | SGM37 Feed Auger P14 | FLOAT_ACTIVE_STATE=LOW (HIGH=water available)");
   Serial.println("Commands: f=feed  w=water refill  t=tare  r=reset faults  s=EMERGENCY STOP  d=diagnostics  ?=help");
   Serial.printf("[DIAG] Sensor/actuator diagnostics every %lu ms + on-demand 'd'\n", DIAGNOSTICS_PRINT_INTERVAL_MS);
 
@@ -2439,6 +2958,7 @@ void setup() {
   //     before any HTTP endpoint can be hit, then queue an endpoint sync.
   initLocalAuthToken();
   deviceEndpointSyncPending = true;
+  loadFeedSchedules();   // NVS "coopsched" — must be loaded before loop() ticks
 
   // --- HX711 load cell ---
   scale.begin(PIN_HX711_DT, PIN_HX711_SCK);
@@ -2453,8 +2973,9 @@ void setup() {
     Serial.println("[WARN] Feed Bowl Load Cell HX711 (P16/P4) not ready at boot - check wiring. SGM37 Feed Auger (P14) will rely on 15 s safety timeout only.");
   }
 
-  // --- Seed the reservoir debouncer with the current (assumed stable) pin level ---
+  // --- Seed the float debouncers with the current (assumed stable) pin levels ---
   floatReservoir = makeDebouncedInput(PIN_FLOAT_RESERVOIR, FLOAT_DEBOUNCE_MS);
+  floatTray      = makeDebouncedInput(PIN_FLOAT_TRAY,      FLOAT_DEBOUNCE_MS);
 
   lastHopperMs      = millis();   // first hopper measurement ~2 s after boot
   lastStatusPrintMs = 0;          // print first status line immediately
@@ -2489,8 +3010,9 @@ void setup() {
     startMdnsAdvertising();
   }
 
-  // --- NTP time sync: configure after Wi-Fi connect so last_seen is ISO-8601 UTC ---
-  configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  // --- NTP time sync: UTC+8 (Philippine Time) so the onboard schedule engine
+  //     and last_seen timestamps resolve on the correct local clock ---
+  configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
 
   // ============================================================================
   // PHASE 1: command queues, NVS journal, local HTTP server, cloud-sync task
@@ -2522,6 +3044,9 @@ void setup() {
   httpServer.on("/v1/commands", HTTP_POST, handlePostCommand);
   httpServer.on("/v1/commands", HTTP_GET, handleGetCommand);
   httpServer.on("/v1/pair", HTTP_POST, handlePair);
+  httpServer.on("/v1/schedules", HTTP_GET, handleGetSchedules);
+  httpServer.on("/v1/schedules", HTTP_PUT, handlePutSchedules);
+  httpServer.on("/v1/status", HTTP_GET, handleStatus);
   httpServer.onNotFound(handleNotFound);
   const char* headerKeys[] = {"X-Device-Token"};
   httpServer.collectHeaders(headerKeys, 1);
@@ -2605,7 +3130,7 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED && !wifiWasConnected) {
     wifiWasConnected = true;
     wifiConnected = true;
-    configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+    configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
     Serial.printf("[NET] WiFi connected! IP: %s | RSSI: %d dBm\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
   }
@@ -2640,6 +3165,7 @@ void loop() {
   processCommandQueue();          // cloud/queued commands -> journaled dispatch
   updateWaterStateMachine(now);   // refill + dry-run protection
   updateFeedStateMachine(now);    // dispense + bowl-weight dosing
+  updateFeedScheduler(now);       // NTP-synced onboard feeding schedules (1 Hz, non-blocking)
   updateHopperMonitor(now);       // filtered HC-SR04 hopper level
   updateStatusLed(now);           // fault blink / busy solid
   printStatusLine(now);           // 1 Hz single-line summary
