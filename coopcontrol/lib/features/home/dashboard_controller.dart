@@ -1,5 +1,10 @@
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'dart:async';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:supabase_flutter/supabase_flutter.dart'
+    hide SupabaseClient;
+
+import '../../core/networking/device_discovery_service.dart';
 import '../../core/networking/esp32_client.dart';
 import '../../core/networking/esp32_settings.dart';
 import '../../core/supabase/supabase_client.dart';
@@ -7,6 +12,7 @@ import '../../data/models/device_state.dart';
 import '../../data/repositories/device_state_repository.dart';
 import '../../data/repositories/esp32_telemetry_repository.dart';
 import '../../data/repositories/mock/mock_device_state_repository.dart';
+import '../../data/repositories/supabase/supabase_device_repository.dart';
 import '../../data/repositories/supabase/supabase_device_state_repository.dart';
 
 /// How recent a local snapshot must be to count as "live".
@@ -48,6 +54,199 @@ final esp32ClientProvider = Provider<Esp32Client?>((ref) {
     expectedDeviceId: expectedId.isNotEmpty ? expectedId : null,
   );
 });
+
+/// Reads endpoint credentials (local_api_token, last_local_ip/port) from the
+/// Supabase `devices` row. Null when Supabase or DEVICE_ID isn't configured.
+final supabaseDeviceRepositoryProvider =
+    Provider<SupabaseDeviceRepository?>((ref) {
+      final supabase = SupabaseClient.client;
+      final deviceId = SupabaseClient.deviceId;
+      if (supabase == null || deviceId == null || deviceId.isEmpty) {
+        return null;
+      }
+      return SupabaseDeviceRepository(
+        client: supabase.client,
+        deviceId: deviceId,
+      );
+    });
+
+/// UI-facing discovery scan state.
+class DeviceDiscoveryState {
+  final bool isDiscovering;
+  final VerifiedEndpoint? lastVerified;
+  final String? lastError;
+
+  const DeviceDiscoveryState({
+    this.isDiscovering = false,
+    this.lastVerified,
+    this.lastError,
+  });
+}
+
+/// Drives automatic ESP32 LAN discovery: scans on startup (when
+/// autoDiscovery is enabled), whenever telemetry reports the device
+/// unavailable, and on explicit Scan Now requests. A verified endpoint is
+/// persisted via esp32SettingsProvider so esp32ClientProvider reconnects
+/// without user input.
+class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
+  DeviceDiscoveryController(this._ref)
+    : super(const DeviceDiscoveryState()) {
+    // Auto-scan once settings load and autoDiscovery is enabled; also pull
+    // cloud-synced credentials (token + last known LAN IP) once per session.
+    _ref.listen<Esp32Settings?>(esp32SettingsProvider, (_, next) {
+      if (next == null) return;
+      unawaited(_syncCloudCredentials());
+      if (next.autoDiscovery == true) unawaited(_autoScan());
+    }, fireImmediately: true);
+
+    // Re-sync credentials the moment a user signs in — the devices row is
+    // only readable/claimable with an authenticated session, so the startup
+    // sync above may have run before login and found nothing.
+    final supabase = SupabaseClient.client;
+    if (supabase != null) {
+      _authSub = supabase.client.auth.onAuthStateChange.listen((state) {
+        if (state.event == AuthChangeEvent.signedIn ||
+            state.event == AuthChangeEvent.initialSession) {
+          _cloudSyncDone = false;
+          unawaited(_syncCloudCredentials());
+        }
+      });
+    }
+  }
+
+  final Ref _ref;
+  StreamSubscription<AuthState>? _authSub;
+  bool _scanInFlight = false;
+  bool _autoScanDone = false;
+  bool _cloudSyncDone = false;
+  bool _disposed = false;
+  int _lastAutoScanMs = 0;
+
+  /// Minimum gap between automatic (non-user-initiated) scans so a flapping
+  /// link doesn't spam the LAN with probes.
+  static const int _autoScanCooldownMs = 15000;
+
+  /// Explicit user request — always runs (unless one is in flight).
+  Future<void> scanNow() => _scan();
+
+  /// Triggered by the telemetry repository after maxConsecutiveFailures.
+  void onDeviceUnavailable() {
+    final settings = _ref.read(esp32SettingsProvider);
+    if (settings?.autoDiscovery != true) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastAutoScanMs < _autoScanCooldownMs) return;
+    unawaited(_scan());
+  }
+
+  Future<void> _autoScan() async {
+    if (_autoScanDone) return;
+    final settings = _ref.read(esp32SettingsProvider);
+    if (settings?.autoDiscovery != true) return;
+    _autoScanDone = true;
+    await _scan();
+  }
+
+  /// Pull local_api_token + last_local_ip/port from the Supabase `devices`
+  /// row once per session. The token replaces the dart-define fallback and
+  /// the IP becomes the tertiary discovery candidate (cloud fallback).
+  Future<void> _syncCloudCredentials() async {
+    if (_cloudSyncDone || _disposed) return;
+    _cloudSyncDone = true;
+    final repo = _ref.read(supabaseDeviceRepositoryProvider);
+    if (repo == null) return;
+    try {
+      final creds = await repo.fetchCredentials();
+      if (creds == null || _disposed) return;
+      await _ref
+          .read(esp32SettingsProvider.notifier)
+          .applySyncedCredentials(
+            token: creds.localApiToken,
+            cloudHost: creds.lastLocalIp,
+            cloudPort: creds.lastLocalPort,
+          );
+    } catch (_) {
+      // Cloud sync is best-effort — LAN discovery still works without it.
+    }
+  }
+
+  Future<void> _scan() async {
+    if (_scanInFlight) return;
+    _scanInFlight = true;
+    _lastAutoScanMs = DateTime.now().millisecondsSinceEpoch;
+    state = DeviceDiscoveryState(
+      isDiscovering: true,
+      lastVerified: state.lastVerified,
+      lastError: state.lastError,
+    );
+    try {
+      final settings = _ref.read(esp32SettingsProvider);
+      final expectedId = SupabaseClient.deviceId ?? '';
+      final service = DeviceDiscoveryService(
+        expectedDeviceId: expectedId.isNotEmpty ? expectedId : null,
+        cloudFallbackHost: settings?.cloudFallbackHost,
+        cloudFallbackPort: settings?.cloudFallbackPort ?? 80,
+      );
+      final found = await service.discover();
+      if (_disposed) return;
+      if (found != null) {
+        state = DeviceDiscoveryState(
+          isDiscovering: false,
+          lastVerified: found,
+          lastError: null,
+        );
+        // Persist immediately — esp32ClientProvider rebuilds and the
+        // telemetry repository reconnects to the new address.
+        await _ref
+            .read(esp32SettingsProvider.notifier)
+            .updateDiscoveredEndpoint(found.host, found.port);
+      } else {
+        state = DeviceDiscoveryState(
+          isDiscovering: false,
+          lastVerified: state.lastVerified,
+          lastError: 'No ESP32 found on LAN',
+        );
+      }
+    } catch (e) {
+      if (!_disposed) {
+        state = DeviceDiscoveryState(
+          isDiscovering: false,
+          lastVerified: state.lastVerified,
+          lastError: '$e',
+        );
+      }
+    } finally {
+      _scanInFlight = false;
+      if (!_disposed && state.isDiscovering) {
+        state = DeviceDiscoveryState(
+          isDiscovering: false,
+          lastVerified: state.lastVerified,
+          lastError: state.lastError,
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _authSub?.cancel();
+    super.dispose();
+  }
+}
+
+final deviceDiscoveryControllerProvider =
+    StateNotifierProvider<DeviceDiscoveryController, DeviceDiscoveryState>((
+      ref,
+    ) {
+      final controller = DeviceDiscoveryController(ref);
+      ref.onDispose(controller.dispose);
+      return controller;
+    });
+
+/// Convenience: whether a LAN discovery scan is currently running.
+final isDiscoveringProvider = Provider<bool>(
+  (ref) => ref.watch(deviceDiscoveryControllerProvider).isDiscovering,
+);
 
 /// Local ESP32 telemetry monitor. Polls /telemetry ~1/s while the dashboard
 /// is active; owns the repository lifecycle and device-id adoption.
@@ -100,6 +299,9 @@ class LocalTelemetryController extends StateNotifier<AsyncValue<DeviceState?>> {
     repo.onUnavailable = (e) {
       _error = e;
       state = AsyncValue.data(_lastLocal);
+      _ref
+          .read(deviceDiscoveryControllerProvider.notifier)
+          .onDeviceUnavailable();
     };
     repo.onRecovered = () {
       _error = null;

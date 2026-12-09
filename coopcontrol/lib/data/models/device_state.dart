@@ -111,6 +111,7 @@ class DeviceState {
   final int? wifiRssi;
   final String? wifiIp;
   final String? esp32Host; // configured local address (local source only)
+  final int? esp32Port; // configured local port (local source only)
 
   // HX711 feed bowl
   final bool? scaleReady;
@@ -165,6 +166,7 @@ class DeviceState {
     this.wifiRssi,
     this.wifiIp,
     this.esp32Host,
+    this.esp32Port,
     this.scaleReady,
     this.scaleRawCounts,
     this.scaleWeightG,
@@ -198,6 +200,7 @@ class DeviceState {
   factory DeviceState.fromEsp32Telemetry(
     Esp32Telemetry t,
     String host, {
+    int? port,
     required DateTime receivedAt,
   }) {
     return DeviceState(
@@ -211,6 +214,7 @@ class DeviceState {
       wifiRssi: t.wifi.connected ? t.wifi.rssi : null,
       wifiIp: t.wifi.connected && t.wifi.ip.isNotEmpty ? t.wifi.ip : null,
       esp32Host: host,
+      esp32Port: port,
       scaleReady: t.scale.ready,
       scaleRawCounts: t.scale.rawCounts,
       scaleWeightG: t.scale.weightG,
@@ -273,6 +277,7 @@ class DeviceState {
       wifiRssi: null,
       wifiIp: null,
       esp32Host: null,
+      esp32Port: null,
       scaleReady: null,
       scaleRawCounts: null,
       scaleWeightG: weightG,
@@ -391,6 +396,7 @@ class DeviceState {
       wifiRssi: wifiRssi,
       wifiIp: wifiIp,
       esp32Host: esp32Host,
+      esp32Port: esp32Port,
       scaleReady: scaleReady,
       scaleRawCounts: scaleRawCounts,
       scaleWeightG: scaleWeightG,

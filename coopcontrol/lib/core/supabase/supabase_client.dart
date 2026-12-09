@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../constants/app_constants.dart';
@@ -17,14 +20,30 @@ class SupabaseClient {
     return _instance!;
   }
 
-  /// Initialize Supabase with credentials from environment variables
+  /// Bundled runtime config fallback: assets/config/secrets.json (git-ignored;
+  /// copy secrets.example.json). --dart-define values always take precedence.
+  static Future<Map<String, String>> _loadBundledSecrets() async {
+    try {
+      final raw = await rootBundle.loadString('assets/config/secrets.json');
+      final json = jsonDecode(raw);
+      if (json is Map<String, dynamic>) {
+        return json.map((k, v) => MapEntry(k, '$v'));
+      }
+    } catch (_) {
+      // File absent or malformed — dart-define/mock mode still works.
+    }
+    return const {};
+  }
+
+  /// Initialize Supabase with credentials from --dart-define, falling back to
+  /// the bundled assets/config/secrets.json so plain `flutter run` works.
   /// Returns true if initialization succeeded, false if keys are missing
   static Future<bool> initialize() async {
-    final supabaseUrl = const String.fromEnvironment(
+    var supabaseUrl = const String.fromEnvironment(
       AppConstants.supabaseUrlKey,
       defaultValue: '',
     );
-    final supabaseAnonKey = const String.fromEnvironment(
+    var supabaseAnonKey = const String.fromEnvironment(
       AppConstants.supabaseAnonKeyKey,
       defaultValue: '',
     );
@@ -32,6 +51,21 @@ class SupabaseClient {
       AppConstants.deviceIdKey,
       defaultValue: '',
     );
+
+    if (supabaseUrl.isEmpty ||
+        supabaseAnonKey.isEmpty ||
+        (deviceId ?? '').isEmpty) {
+      final bundled = await _loadBundledSecrets();
+      if (supabaseUrl.isEmpty) {
+        supabaseUrl = bundled[AppConstants.supabaseUrlKey] ?? '';
+      }
+      if (supabaseAnonKey.isEmpty) {
+        supabaseAnonKey = bundled[AppConstants.supabaseAnonKeyKey] ?? '';
+      }
+      if ((deviceId ?? '').isEmpty) {
+        deviceId = bundled[AppConstants.deviceIdKey] ?? '';
+      }
+    }
 
     if (supabaseUrl.isEmpty || supabaseAnonKey.isEmpty) {
       // Keys not provided - will use mock repositories

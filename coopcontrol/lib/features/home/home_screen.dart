@@ -270,6 +270,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     LocalTelemetryController localCtrl,
   ) {
     final settings = ref.watch(esp32SettingsProvider);
+    final discovery = ref.watch(deviceDiscoveryControllerProvider);
+    final autoDiscovery = settings?.autoDiscovery ?? true;
+    final localAsync = ref.watch(localTelemetryProvider);
+    final local = localAsync.valueOrNull;
+    final localStale = local != null &&
+        DateTime.now().difference(local.updatedAt) >= kLocalLiveWindow;
+    final searching = autoDiscovery &&
+        (discovery.isDiscovering || localStale);
     final sourceLabel = switch (state.source) {
       TelemetrySource.local when isLiveLocal => 'LOCAL LIVE',
       TelemetrySource.local => 'LOCAL (STALE)',
@@ -327,9 +335,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             ],
           ),
           const SizedBox(height: AppTheme.spaceSm),
-          _infoRow('ESP32', settings?.baseUrl ?? 'not configured'),
-          if (state.esp32Host != null) _infoRow('Device IP', state.esp32Host!),
-          if (state.wifiIp != null) _infoRow('Wi-Fi IP', state.wifiIp!),
+          if (searching)
+            _infoRow('ESP32 IP', 'Searching for ESP32 on LAN...')
+          else
+            _infoRowWithBadge(
+              'ESP32 IP',
+              state.esp32Host != null
+                  ? '${state.esp32Host}:${state.esp32Port ?? settings?.port ?? 80}'
+                  : (settings != null
+                        ? '${settings.host}:${settings.port}'
+                        : 'not configured'),
+              autoDiscovery ? 'AUTO (LAN)' : 'MANUAL',
+              autoDiscovery ? AppTheme.primary : AppTheme.secondary,
+            ),
           _infoRow(
             'Wi-Fi',
             state.source == TelemetrySource.cloud
@@ -1068,6 +1086,49 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     );
   }
 
+  Widget _infoRowWithBadge(
+    String label,
+    String value,
+    String badge,
+    Color badgeColor,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTheme.onSurfaceVariant,
+            ),
+          ),
+          Flexible(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    value,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.onSurface,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                _statusChip(badge, badgeColor),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _metricRow(String label, String value, {Color? valueColor}) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
@@ -1226,15 +1287,28 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
   }
 
   Future<void> _save() async {
-    final host = _hostController.text.trim();
-    final port = int.tryParse(_portController.text.trim()) ?? 0;
-    if (!Esp32Settings.isValidHost(host)) {
-      setState(() => _error = 'Invalid host address');
-      return;
-    }
-    if (port < 1 || port > 65535) {
-      setState(() => _error = 'Port must be 1–65535');
-      return;
+    final settings = ref.read(esp32SettingsProvider);
+    final autoDiscovery = settings?.autoDiscovery ?? true;
+    final String host;
+    final int port;
+    if (autoDiscovery) {
+      // Auto mode: keep the last discovered endpoint; fields are hidden.
+      host = settings?.host ?? _hostController.text.trim();
+      port =
+          settings?.port ??
+          int.tryParse(_portController.text.trim()) ??
+          Esp32Settings.configuredDefaultPort;
+    } else {
+      host = _hostController.text.trim();
+      port = int.tryParse(_portController.text.trim()) ?? 0;
+      if (!Esp32Settings.isValidHost(host)) {
+        setState(() => _error = 'Invalid host address');
+        return;
+      }
+      if (port < 1 || port > 65535) {
+        setState(() => _error = 'Port must be 1–65535');
+        return;
+      }
     }
     try {
       await ref
@@ -1243,6 +1317,7 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
             host: host,
             port: port,
             token: _tokenController.text,
+            autoDiscovery: autoDiscovery,
           );
       if (mounted) Navigator.pop(context);
     } catch (e) {
@@ -1252,37 +1327,100 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final settings = ref.watch(esp32SettingsProvider);
+    final autoDiscovery = settings?.autoDiscovery ?? true;
+    final discovery = ref.watch(deviceDiscoveryControllerProvider);
     return AlertDialog(
       title: const Text('ESP32 Connection'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Enter the ESP32 local IP address. It may change when the router '
-            'reassigns DHCP leases.',
-            style: TextStyle(fontSize: 12, color: AppTheme.onSurfaceVariant),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _hostController,
-            decoration: const InputDecoration(
-              labelText: 'ESP32 IP / hostname',
-              hintText: '192.168.1.50',
-              border: OutlineInputBorder(),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text(
+              'Automatic LAN Discovery',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
             ),
-            keyboardType: TextInputType.url,
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _portController,
-            decoration: const InputDecoration(
-              labelText: 'Port',
-              border: OutlineInputBorder(),
+            subtitle: const Text(
+              'Find the ESP32 on the local network automatically',
+              style: TextStyle(fontSize: 12),
             ),
-            keyboardType: TextInputType.number,
+            value: autoDiscovery,
+            onChanged: (v) => ref
+                .read(esp32SettingsProvider.notifier)
+                .setAutoDiscovery(v),
           ),
-          const SizedBox(height: 8),
+          if (autoDiscovery) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Discovered: ${settings?.host ?? '—'}'
+                    ':${settings?.port ?? 80}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.onSurface,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: discovery.isDiscovering
+                      ? null
+                      : () => ref
+                            .read(deviceDiscoveryControllerProvider.notifier)
+                            .scanNow(),
+                  icon: const Icon(Icons.wifi_find, size: 18),
+                  label: Text(
+                    discovery.isDiscovering ? 'Scanning…' : 'Scan Now',
+                  ),
+                ),
+              ],
+            ),
+            if (discovery.lastError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  discovery.lastError!,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppTheme.error,
+                  ),
+                ),
+              ),
+            const SizedBox(height: 8),
+          ] else ...[
+            const Text(
+              'Enter the ESP32 local IP address. It may change when the '
+              'router reassigns DHCP leases.',
+              style: TextStyle(
+                fontSize: 12,
+                color: AppTheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _hostController,
+              decoration: const InputDecoration(
+                labelText: 'ESP32 IP / hostname',
+                hintText: '192.168.1.50',
+                border: OutlineInputBorder(),
+              ),
+              keyboardType: TextInputType.url,
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _portController,
+              decoration: const InputDecoration(
+                labelText: 'Port',
+                border: OutlineInputBorder(),
+              ),
+              keyboardType: TextInputType.number,
+            ),
+            const SizedBox(height: 8),
+          ],
           TextField(
             controller: _tokenController,
             obscureText: true,

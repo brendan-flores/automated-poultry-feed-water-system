@@ -10,7 +10,9 @@ import '../../core/networking/esp32_client.dart';
 class Esp32TelemetryRepository {
   static const Duration pollInterval = Duration(seconds: 1);
   static const Duration healthCheckInterval = Duration(seconds: 30);
-  static const int maxConsecutiveFailures = 5;
+  // 2 consecutive failures (~2-3 s at 1 s poll + 1.5 s timeout) trigger
+  // onUnavailable so a DHCP IP change triggers re-discovery quickly.
+  static const int maxConsecutiveFailures = 2;
 
   final Esp32Client client;
   final String expectedDeviceId;
@@ -64,6 +66,7 @@ class Esp32TelemetryRepository {
       return DeviceState.fromEsp32Telemetry(
         t,
         client.host,
+        port: client.port,
         receivedAt: DateTime.now(),
       );
     } catch (e) {
@@ -81,6 +84,7 @@ class Esp32TelemetryRepository {
         DeviceState.fromEsp32Telemetry(
           t,
           client.host,
+          port: client.port,
           receivedAt: DateTime.now(),
         ),
       );

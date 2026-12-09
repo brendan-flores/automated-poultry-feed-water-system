@@ -64,7 +64,7 @@ class Esp32Client {
   Esp32Client({
     required this.host,
     this.port = 80,
-    this.timeout = const Duration(seconds: 3),
+    this.timeout = const Duration(milliseconds: 1500),
     this.token = '',
     this.expectedDeviceId,
   });
