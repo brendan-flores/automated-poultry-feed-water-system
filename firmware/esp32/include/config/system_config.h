@@ -18,8 +18,6 @@ constexpr float HOPPER_FULL_CM    = 5.0f;   // distance reading = full hopper  (
 constexpr float ULTRASONIC_TIMEOUT_CM = -1.0f;  // sentinel for a timed-out ping
 constexpr unsigned long PING_TIMEOUT_US = 30000UL;  // 30 ms pulseIn() timeout (~5 m max range)
 constexpr unsigned long HOPPER_SAMPLE_INTERVAL_MS = 2000UL;  // hopper measured every 2 s
-constexpr unsigned long HOPPER_WARN_REPEAT_MS     = 15000UL; // repeat interval for a persisting hopper warning
-constexpr unsigned long NET_FAIL_REPEAT_MS       = 30000UL; // repeat interval for identical Supabase HTTP failures
 constexpr unsigned long HOPPER_PING_GAP_MS        = 40UL;    // spacing between pings (avoid echo crosstalk)
 
 // --- Float switch polarity ---
@@ -38,8 +36,9 @@ constexpr unsigned long PUMP_REFILL_DURATION_MS = 5000UL;  // 5 s bounded manual
 constexpr unsigned long FEED_TIMEOUT_MS = 15000UL;  // 15 s max auger run (empty hopper / jam protection)
 
 // --- User feedback cadence ---
-constexpr unsigned long STATUS_PRINT_INTERVAL_MS = 5000UL;   // calm terminal: status every 5 s
-constexpr unsigned long DIAGNOSTICS_PRINT_INTERVAL_MS = 10000UL;  // full sensor/actuator diagnostic block every 10 s (or on-demand via 'd')
+constexpr unsigned long STATUS_TABLE_INTERVAL_MS = 60000UL;   // compact ASCII status table every 60 s (logging only)
+constexpr unsigned long DIAGNOSTICS_PRINT_INTERVAL_MS = 10000UL;  // DEBUG-verbosity heartbeat interval
+constexpr unsigned long LOG_REMIND_INTERVAL_MS   = 60000UL;   // "still failing" reminder for a persisting log condition
 constexpr unsigned long LED_FAULT_TOGGLE_MS      = 250UL;   // 2 Hz blink on any fault
 constexpr unsigned long LED_BLINK_MS             = 150UL;   // boot confirmation blink
 
@@ -69,6 +68,8 @@ static constexpr unsigned long UDP_BEACON_INTERVAL_MS = 5000UL;
 // Offline LAN pairing window: after the Serial 'p' command (or physical
 // access), POST /v1/pair accepts a new local API token for this long.
 static constexpr unsigned long PAIRING_WINDOW_MS = 30000UL;
+static constexpr unsigned long PAIR_BUTTON_DEBOUNCE_MS = 50UL;
+static constexpr unsigned long LED_PAIRING_TOGGLE_MS   = 125UL;  // 4 Hz fast blink while pairing window open
 
 // Telemetry snapshot cadence pushed from loop() to the cloud task (replaceable)
 static constexpr unsigned long TELEMETRY_SNAPSHOT_INTERVAL_MS = 100UL;
@@ -110,11 +111,12 @@ static constexpr size_t   SCHEDULE_LABEL_MAX_LEN = 32;   // chars, excluding NUL
 // 3) TEST CONFIGURATION
 // ============================================================================
 
-// BARE BOARD CLOUD TEST: when 1, enables test mode with extra diagnostic prints
-// and initial test transactions in setup(). Does not suppress HTTP operations.
-#define BARE_BOARD_CLOUD_TEST 1
+// BARE BOARD CLOUD TEST: when 1, prints an extra boot-time diagnostic banner
+// and runs one test PATCH/GET pair in setup(). Gates ONLY that boot block —
+// it does not affect log verbosity, dedup, or the status table.
+#define BARE_BOARD_CLOUD_TEST 0
 
 // Firmware version string reported by /health and /telemetry
-#define FIRMWARE_VERSION "phase2-single-float-manual-pump"
+#define FIRMWARE_VERSION "phase3-dual-float-cloud-pairing"
 
 #endif // SYSTEM_CONFIG_H

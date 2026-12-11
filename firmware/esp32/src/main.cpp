@@ -49,11 +49,233 @@
 #include "nvs_guard.h"
 #include "config/board_pins.h"
 #include "config/system_config.h"
+#include "serial_fmt.h"
+
+// ============================================================================
+// 5a) SERIAL LOGGER — the ONLY path to Serial output. Every line is formatted
+//     into a local buffer and written with a single Serial.write while holding
+//     logMutex, so lines from loopTask, supabaseTask and the Wi-Fi event task
+//     can never interleave. The mutex is never held across HTTP/NVS/blocking
+//     work, and nothing here may be called from an ISR.
+//     Format (serial_fmt.h logLinePrefix — every column fixed width):
+//       "[+00:00:03] [INFO ] [WIFI]    >> message"
+//       - TIME is always 9 chars: "+HH:MM:SS" uptime before NTP sync,
+//         " HH:MM:SS" wall clock (UTC+8) after — leading space keeps width
+//       - LEVEL is 5 chars inside brackets; TAG is "[TAG]" padded to 9 chars
+//       - the message column is identical before and after NTP sync
+// ============================================================================
+enum LogLevel : uint8_t { LOG_ERROR = 0, LOG_WARN = 1, LOG_INFO = 2, LOG_DEBUG = 3 };
+
+static SemaphoreHandle_t logMutex = nullptr;   // created first in setup()
+static LogLevel          logLevel = LOG_INFO;  // runtime verbosity ('v' cycles it)
+static bool              ntpSyncEventLogged = false;
+
+static const char* logLevelName(LogLevel l) {
+  switch (l) {
+    case LOG_ERROR: return "ERROR";
+    case LOG_WARN:  return "WARN";
+    case LOG_INFO:  return "INFO";
+    default:        return "DEBUG";
+  }
+}
+
+// NTP wall clock (UTC+8, via configTime -> setenv("TZ")) once synced;
+// "+HH:MM:SS" uptime before. time() + localtime_r never blocks — unlike
+// getLocalTime(), which polls with delay() even at timeout 0.
+// BOTH forms are exactly 9 chars so the message column never moves:
+//   "+00:00:03" (uptime, '+' prefix) | " 02:49:32" (wall, leading space)
+// Uptime saturates at +99:59:59 — the field must never widen.
+static void logTimestamp(char* out, size_t len) {
+  const time_t tnow = time(nullptr);
+  if (tnow > 1700000000) {
+    struct tm ti;
+    localtime_r(&tnow, &ti);
+    snprintf(out, len, " %02d:%02d:%02d", ti.tm_hour, ti.tm_min, ti.tm_sec);
+    return;
+  }
+  unsigned long up = millis() / 1000UL;
+  if (up >= 360000UL) up = 359999UL;   // cap at +99:59:59 (9 chars max)
+  snprintf(out, len, "+%02lu:%02lu:%02lu",
+           up / 3600UL, (up / 60UL) % 60UL, up % 60UL);
+}
+
+// Single entry point for all log lines. `fmt`/`args` are rendered into a
+// stack buffer first; the mutex is held only for the Serial.write itself.
+// Worst-case line: 30-char prefix + 89-char message + '\n' = 120 bytes
+// (~10.4 ms UART drain at 115200 baud; typically <1 ms).
+static void logf(LogLevel lvl, const char* tag, const char* fmt, ...) {
+  if (lvl > logLevel) return;
+  char msg[90];   // LOG_PREFIX_LEN(30) + <=89 chars + newline = <=120 bytes
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  msg[sizeof(msg) - 1] = '\0';
+
+  char ts[16];
+  logTimestamp(ts, sizeof(ts));
+  char prefix[LOG_PREFIX_LEN + 2];
+  logLinePrefix(prefix, sizeof(prefix), ts, logLevelName(lvl), tag);
+  char line[LOG_PREFIX_LEN + 92];
+  const int n = snprintf(line, sizeof(line), "%s%s\n", prefix, msg);
+  if (n <= 0) return;
+  const size_t wn = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+  if (logMutex) xSemaphoreTake(logMutex, portMAX_DELAY);
+  Serial.write((const uint8_t*)line, wn);
+  if (logMutex) xSemaphoreGive(logMutex);
+}
+
+// Raw pre-formatted line (status table) — same mutex, no level/tag wrapper.
+static void logRawLine(const char* s) {
+  if (logMutex) xSemaphoreTake(logMutex, portMAX_DELAY);
+  Serial.write((const uint8_t*)s, strlen(s));
+  if (logMutex) xSemaphoreGive(logMutex);
+}
+
+// One-time event when the clock first becomes NTP-synced. Called from loop().
+static void checkNtpSyncEvent() {
+  if (!ntpSyncEventLogged && time(nullptr) > 1700000000) {
+    ntpSyncEventLogged = true;
+    logf(LOG_INFO, "SYS", ">> NTP synced");
+  }
+}
+
+// 'v' command: cycle ERROR -> WARN -> INFO -> DEBUG and report the new level.
+static void cycleLogVerbosity() {
+  logLevel = (LogLevel)((logLevel + 1) % 4);
+  logf(LOG_INFO, "SYS", ">> verbosity %s", logLevelName(logLevel));
+}
+
+// ============================================================================
+// 5a2) CHANGE-DETECTION DEDUP — a repeating condition prints once on entry,
+//      stays quiet while it repeats (count tracked for the status table),
+//      and re-prints a "still failing" reminder at most every
+//      LOG_REMIND_INTERVAL_MS. NetReportState below reuses this policy for
+//      the two Supabase HTTP channels.
+// ============================================================================
+struct DedupState {
+  bool          active       = false;
+  char          cond[24]     = "";
+  uint32_t      count        = 0;
+  unsigned long sinceMs      = 0;
+  unsigned long lastRemindMs = 0;
+};
+
+// Returns 1 = new/changed condition (caller prints the line),
+//         2 = reminder due   (caller prints "still failing ..."),
+//         0 = keep quiet.
+static int dedupObserve(DedupState& s, const char* cond, unsigned long now) {
+  if (!s.active || strcmp(s.cond, cond) != 0) {
+    s.active = true;
+    strncpy(s.cond, cond, sizeof(s.cond) - 1);
+    s.cond[sizeof(s.cond) - 1] = '\0';
+    s.count         = 1;
+    s.sinceMs       = now;
+    s.lastRemindMs  = now;
+    return 1;
+  }
+  s.count++;
+  if ((now - s.lastRemindMs) >= LOG_REMIND_INTERVAL_MS) {
+    s.lastRemindMs = now;
+    return 2;
+  }
+  return 0;
+}
+
+static void dedupClear(DedupState& s) {
+  s.active = false;
+  s.count  = 0;
+}
+
+// "x<count>, <minutes> min" — shared tail for "still failing" reminders.
+static void dedupStats(const DedupState& s, unsigned long now,
+                       char* out, size_t n) {
+  snprintf(out, n, "x%lu, %lu min",
+           (unsigned long)s.count, (now - s.sinceMs) / 60000UL);
+}
+
+// ============================================================================
+// 5a3) FLAP GUARD — anti-spam for oscillating sensor conditions (HX711 raw
+//      data / readiness, HC-SR04 pings). A bad condition must persist
+//      FLAP_BAD_ON evaluations before its fault line is logged, and recovery
+//      is only logged after FLAP_RECOVER_GOOD consecutive good evaluations —
+//      so a single good sample can never produce a "recovered" line.
+//      Transitions are counted in a rolling FLAP_WINDOW_MS window; at
+//      FLAP_MAX transitions the guard logs "unstable (flapping xN in 60 s)"
+//      once and suppresses ALL further fault/recovery lines until the
+//      condition has been continuously good for FLAP_STABLE_MS. The flap
+//      counter stays visible in the status table.
+// ============================================================================
+struct FlapGuard {
+  uint8_t       badStreak     = 0;    // consecutive bad evaluations
+  uint16_t      goodStreak    = 0;    // consecutive good evaluations
+  bool          badReported   = false; // fault line currently "in effect"
+  bool          suppressed    = false; // unstable: fault/recover lines muted
+  uint8_t       flapCount     = 0;    // transitions in current window
+  unsigned long windowStartMs = 0;
+  unsigned long lastBadMs     = 0;    // last bad eval (stable-timer base)
+};
+
+static constexpr uint8_t  FLAP_BAD_ON       = 3;     // evals before FAULT line
+static constexpr uint8_t  FLAP_RECOVER_GOOD = 5;     // good evals before recovery
+static constexpr uint16_t FLAP_WINDOW_MS    = 60000; // flap-counting window
+static constexpr uint16_t FLAP_STABLE_MS    = 60000; // suppression release time
+static constexpr uint8_t  FLAP_MAX          = 3;     // transitions -> unstable
+
+enum FlapEvent : uint8_t { FLAP_NONE = 0, FLAP_FAULT, FLAP_RECOVER, FLAP_UNSTABLE };
+
+// One evaluation. `bad` = the condition is currently failing.
+// Returns FLAP_FAULT / FLAP_RECOVER / FLAP_UNSTABLE when the caller should
+// print a line; FLAP_NONE otherwise. Table code reads guard state directly.
+static FlapEvent flapEval(FlapGuard& g, bool bad, unsigned long now) {
+  if (g.windowStartMs == 0UL) {
+    g.windowStartMs = now;
+  } else if ((now - g.windowStartMs) >= (unsigned long)FLAP_WINDOW_MS) {
+    g.windowStartMs = now;
+    g.flapCount     = 0;
+  }
+
+  if (bad) {
+    g.lastBadMs  = now;
+    g.goodStreak = 0;
+    if (g.badStreak < 250) g.badStreak++;
+    if (!g.badReported && !g.suppressed && g.badStreak >= FLAP_BAD_ON) {
+      g.badReported = true;
+      g.flapCount++;
+      if (g.flapCount >= FLAP_MAX) {
+        g.suppressed = true;   // keep flapCount for the table until window rolls
+        return FLAP_UNSTABLE;
+      }
+      return FLAP_FAULT;
+    }
+    return FLAP_NONE;
+  }
+
+  g.badStreak = 0;
+  if (g.goodStreak < 60000) g.goodStreak++;
+  if (g.badReported && !g.suppressed && g.goodStreak >= FLAP_RECOVER_GOOD) {
+    g.badReported = false;
+    g.flapCount++;
+    if (g.flapCount >= FLAP_MAX) {
+      g.suppressed = true;
+      return FLAP_UNSTABLE;
+    }
+    return FLAP_RECOVER;
+  }
+  // Release suppression only after a full stable window with no bad evals.
+  if (g.suppressed && (now - g.lastBadMs) >= (unsigned long)FLAP_STABLE_MS) {
+    g.suppressed    = false;
+    g.badReported   = false;
+    g.flapCount     = 0;
+    g.windowStartMs = now;
+  }
+  return FLAP_NONE;
+}
 
 // Wi-Fi event handler for disconnect reason logging
 static void wifiDisconnectEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   (void)event;
-  Serial.printf("[NET] Wi-Fi disconnected (reason=%d)\n", info.wifi_sta_disconnected.reason);
+  logf(LOG_DEBUG, "WIFI", "disconnect reason=%d", info.wifi_sta_disconnected.reason);
 }
 
 // LAN auto-discovery state. wifiGotIpPending is written by the Wi-Fi event
@@ -73,6 +295,8 @@ static Preferences   authPrefs;
 static volatile bool deviceEndpointSyncPending = false;  // loopTask/event -> cloud task
 static bool          pairingActive = false;              // loopTask only
 static unsigned long pairingExpiresMs = 0;               // loopTask only
+static uint8_t       pairButtonLastRaw = HIGH;            // loopTask only
+static bool          pairButtonLatched = false;           // loopTask only
 
 static void wifiGotIpEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   (void)event;
@@ -220,15 +444,16 @@ float         hopperPercent  = -1.0f;
 float         hopperAccumCm  = 0.0f;
 uint8_t       hopperValidCnt = 0;
 
-unsigned long lastStatusPrintMs = 0;
-unsigned long lastDiagPrintMs   = 0;
+unsigned long lastTableMs       = 0;
+static bool   tablePending      = false;   // 'd' / post-boot -> emit table ASAP
+unsigned long lastHeartbeatMs   = 0;
 unsigned long lastLedToggleMs   = 0;
 bool          ledFaultOn        = false;
 bool          estopLatched      = false;   // diagnostic only: set by emergencyStop(), cleared by resetFaults()
 long          lastScaleRaw      = 0;       // last HX711 raw counts (averaged over SCALE_READ_SAMPLES)
 uint8_t       hopperLastCycleValid = 0;    // valid pings in the most recent completed hopper cycle
-unsigned long lastHopperWarnMs      = 0;   // last time a hopper warning was printed
-uint8_t       hopperWarnKind        = 0;   // 0=none, 1=partial timeouts, 2=no valid samples
+static bool   hopperCycleDone      = false; // first hopper cycle has completed (table WAIT state)
+static FlapGuard hopperGuard;               // anti-flap fault/recovery reporting
 
 // Onboard schedule state (storage/engine live in section 11i below). Declared
 // here because /telemetry reads them before that section is reached.
@@ -239,6 +464,7 @@ static char    lastFeedTriggerSource[16] = "none";
 // Wi-Fi reconnect tracking (prevents WiFi.begin() spam in loop())
 static unsigned long lastWifiAttemptMs = 0;
 static bool          wifiWasConnected = false;
+static DedupState    wifiRetryDedup;   // "still failing: Wi-Fi reconnect ..." reminders
 
 // ============================================================================
 // 5b) WI-FI & SUPABASE REST CONFIG (Step 3 — layered on top of Step 1)
@@ -351,6 +577,7 @@ static LocalCommandRecord localCmdCache[LOCAL_CMD_CACHE_SIZE];
 static uint8_t      localCmdCacheNext = 0;
 static bool         localAuthWarningLogged = false;
 static bool         mdnsStarted = false;
+static String       lastMdnsIp;   // mDNS "advertising" logs once per address
 
 // Forward declarations used across the Phase-1 sections below
 static bool requestFeed(char* reason, size_t reasonLen);
@@ -385,6 +612,8 @@ static void persistLocalToken();
 static void generateLocalTokenHex();
 static bool supabaseSyncDeviceEndpoint();
 static void handlePair();
+static void openPairingWindow(const char* source);
+static void updatePairingButton(unsigned long now);
 static void handleGetSchedules();
 static void handlePutSchedules();
 static void handleStatus();
@@ -394,7 +623,8 @@ static void handleNotFound();
 static void emergencyStop();
 static void resetFaults();
 static bool tareScale();
-static void printDiagnostics(unsigned long now, bool force);
+static void updateStatusTable(unsigned long now);
+static void requestStatusTable();
 
 // ============================================================================
 // 6) ACTUATOR CHOKE POINTS (single place that writes the MOSFET gates)
@@ -425,6 +655,14 @@ static const char* waterModeName(WaterState s) {
     case WATER_TANK_EMPTY_LOCKOUT: return "RESERVOIR_LOCKOUT";
     case WATER_PUMP_TIMEOUT_FAULT: return "FAULT";
     default:                       return "?";
+  }
+}
+
+static const char* commandOriginName(uint8_t origin) {
+  switch (origin) {
+    case CMD_ORIGIN_LOCAL:  return "LOCAL";
+    case CMD_ORIGIN_SERIAL: return "SERIAL";
+    default:                return "CLOUD";
   }
 }
 
@@ -481,41 +719,47 @@ static void pingIntoAccumulator() {
   // Timeouts are counted silently; finishHopperCycle() prints one summary line.
 }
 
-// Rate limiter for hopper warnings: prints immediately on a NEW warning kind,
-// repeats a persisting kind at most every HOPPER_WARN_REPEAT_MS, and lets the
-// caller report recovery the moment a fully-valid cycle arrives.
-static bool hopperWarnAllow(unsigned long now, uint8_t kind) {
-  if (kind != hopperWarnKind ||
-      (now - lastHopperWarnMs) >= HOPPER_WARN_REPEAT_MS) {
-    hopperWarnKind   = kind;
-    lastHopperWarnMs = now;
-    return true;
+// Hopper health reporting goes through hopperGuard (FlapGuard): a cycle with
+// < 3 valid pings is "bad". The fault line needs FLAP_BAD_ON consecutive bad
+// cycles, recovery needs FLAP_RECOVER_GOOD consecutive fully-valid cycles, and
+// rapid fault<->recover oscillation collapses into a single "unstable" line
+// with further fault/recover lines suppressed until 60 s of stable readings.
+// The flap counter stays visible in the status table.
+static void reportHopperHealth(unsigned long now) {
+  const bool bad = (hopperValidCnt < 3);
+  switch (flapEval(hopperGuard, bad, now)) {
+    case FLAP_FAULT:
+      if (hopperValidCnt == 0) {
+        logf(LOG_WARN, "HOPPER", "FAULT no echo, 0/3 pings (check TRIG=P%d ECHO=P%d)",
+             PIN_TRIG, PIN_ECHO);
+      } else {
+        logf(LOG_WARN, "HOPPER", "%u/3 ultrasonic pings timed out",
+             (unsigned)(3 - hopperValidCnt));
+      }
+      break;
+    case FLAP_RECOVER:
+      logf(LOG_INFO, "HOPPER", ">> recovered: stable 3/3 pings (%.1f cm)",
+           (double)hopperCm);
+      break;
+    case FLAP_UNSTABLE:
+      logf(LOG_WARN, "HOPPER", ">> unstable (flapping x%u in 60 s)",
+           (unsigned)hopperGuard.flapCount);
+      break;
+    default: break;
   }
-  return false;
 }
 
 static void finishHopperCycle(unsigned long now) {
+  hopperCycleDone      = true;
   hopperLastCycleValid = hopperValidCnt;
   if (hopperValidCnt > 0) {
     hopperCm      = hopperAccumCm / (float)hopperValidCnt;
     hopperPercent = hopperPercentFromCm(hopperCm);
-    if (hopperValidCnt == 3) {
-      // Full recovery after any prior warning — report immediately (important event).
-      if (hopperWarnKind != 0) {
-        hopperWarnKind = 0;
-        Serial.printf("[HOPPER - HCSR04(P27/P26)] Recovered: 3/3 pings valid (%.1f cm)\n", hopperCm);
-      }
-    } else if (!(BARE_BOARD_CLOUD_TEST == 1) && hopperWarnAllow(now, 1)) {
-      // Suppress repetitive partial-timeout warnings in BARE_BOARD_CLOUD_TEST mode
-      Serial.printf("[HOPPER - HCSR04(P27/P26)] %d/3 ultrasonic pings timed out\n", 3 - hopperValidCnt);
-    }
   } else {
     hopperCm      = ULTRASONIC_TIMEOUT_CM;   // keep % stale but flag cm invalid
     hopperPercent = -1.0f;
-    if (hopperWarnAllow(now, 2)) {
-      Serial.println("[HOPPER - HCSR04(P27/P26)] No valid samples this cycle (check P27 TRIG / P26 ECHO wiring or aim sensor)");
-    }
   }
+  reportHopperHealth(now);
 }
 
 // ============================================================================
@@ -533,13 +777,15 @@ static void finishHopperCycle(unsigned long now) {
 static void enterWaterLockout() {
   setPump(false);
   waterState = WATER_TANK_EMPTY_LOCKOUT;
-  Serial.println("[WATER - ReservoirFloat(P25)] Main Water Reservoir EMPTY -> TANK_EMPTY_LOCKOUT (R385 Water Pump P13 locked OFF)");
+  logf(LOG_ERROR, "WATER", ">> reservoir P%d EMPTY -> TANK_EMPTY_LOCKOUT (pump P%d locked OFF)",
+       PIN_FLOAT_RESERVOIR, PIN_PUMP);
 }
 
 static void enterPumpTimeoutFault(const char* context) {
   setPump(false);
   waterState = WATER_PUMP_TIMEOUT_FAULT;
-  Serial.printf("[WATER - R385 Pump(P13)] %s 30 s dry-run safety timeout -> PUMP_TIMEOUT_FAULT (latched; press 'r' to reset)\n", context);
+  logf(LOG_ERROR, "WATER", ">> %s 30 s dry-run timeout -> PUMP_TIMEOUT_FAULT (latched; press 'r')",
+       context);
 }
 
 static void updateWaterStateMachine(unsigned long now) {
@@ -561,7 +807,8 @@ static void updateWaterStateMachine(unsigned long now) {
         pumpStartMs = now;
         waterState  = WATER_AUTO_REFILLING;
         setPump(true);
-        Serial.println("[WATER - TrayFloat(P19)] Water Tray LOW -> AUTO_REFILL (R385 Pump P13 ON)");
+        logf(LOG_INFO, "WATER", ">> tray P%d LOW -> AUTO_REFILL (pump P%d ON)",
+             PIN_FLOAT_TRAY, PIN_PUMP);
       }
       break;
 
@@ -573,7 +820,8 @@ static void updateWaterStateMachine(unsigned long now) {
         // P19 debounced back to water-available -> immediate shutoff.
         setPump(false);
         waterState = WATER_IDLE;
-        Serial.println("[WATER - TrayFloat(P19)] Water Tray full -> AUTO_REFILL complete, pump OFF");
+        logf(LOG_INFO, "WATER", ">> tray P%d full -> AUTO_REFILL complete, pump OFF",
+             PIN_FLOAT_TRAY);
       } else if ((now - pumpStartMs) >= PUMP_TIMEOUT_MS) {
         enterPumpTimeoutFault("auto-refill");
       }
@@ -587,14 +835,15 @@ static void updateWaterStateMachine(unsigned long now) {
         // P19 full shutoff applies to manual cycles too.
         setPump(false);
         waterState = WATER_IDLE;
-        Serial.println("[WATER - TrayFloat(P19)] Water Tray full during manual refill -> pump OFF");
+        logf(LOG_INFO, "WATER", ">> tray P%d full during manual refill -> pump OFF",
+             PIN_FLOAT_TRAY);
       } else if ((now - pumpStartMs) >= PUMP_TIMEOUT_MS) {
         enterPumpTimeoutFault("manual refill");
       } else if ((now - pumpStartMs) >= PUMP_REFILL_DURATION_MS) {
         // Bounded 5 s manual refill cycle complete -> back to monitoring IDLE.
         setPump(false);
         waterState = WATER_IDLE;
-        Serial.println("[WATER - R385 Pump(P13)] Manual refill complete -> IDLE");
+        logf(LOG_INFO, "WATER", ">> manual refill complete -> IDLE");
       }
       break;
 
@@ -602,7 +851,8 @@ static void updateWaterStateMachine(unsigned long now) {
       setPump(false);                      // hard guarantee: pump stays off
       if (!reservoirEmpty) {
         waterState = WATER_IDLE;           // reservoir refilled -> re-evaluate on next pass
-        Serial.println("[WATER - ReservoirFloat(P25)] Main Water Reservoir has water again -> lockout cleared, back to IDLE");
+        logf(LOG_INFO, "WATER", ">> reservoir P%d has water again -> lockout cleared, IDLE",
+             PIN_FLOAT_RESERVOIR);
       }
       break;
 
@@ -646,7 +896,8 @@ static void updateFeedStateMachine(unsigned long now) {
         setAuger(true);
         feedStartMs = now;
         feedState   = FEED_DISPENSING;
-        Serial.println("[FEED - SGM37 Auger(P14)] Dispense requested -> DISPENSING (auger ON, dosing Feed Bowl)");
+        logf(LOG_INFO, "FEED", ">> dispense requested -> DISPENSING (auger P%d ON)",
+             PIN_AUGER);
       }
       break;
 
@@ -654,12 +905,12 @@ static void updateFeedStateMachine(unsigned long now) {
       if (scaleOk && bowlGrams >= TARGET_BOWL_GRAMS) {
         setAuger(false);
         feedState = FEED_IDLE;
-        Serial.printf("[FEED - BowlHX711(P16/4)] Feed Bowl target weight reached (%.1f g >= %.1f g) -> SGM37 Feed Auger (P14) OFF, FEED_IDLE\n",
-                      bowlGrams, TARGET_BOWL_GRAMS);
+        logf(LOG_INFO, "FEED", ">> bowl target reached (%.1f g >= %.1f g) -> auger OFF, IDLE",
+             (double)bowlGrams, (double)TARGET_BOWL_GRAMS);
       } else if ((now - feedStartMs) >= FEED_TIMEOUT_MS) {
         setAuger(false);
         feedState = FEED_TIMEOUT_FAULT;
-        Serial.println("[FEED - SGM37 Auger(P14)] 15 s safety timeout -> FEED_TIMEOUT_FAULT (Feed Hopper empty or auger jammed? press 'r' to reset)");
+        logf(LOG_ERROR, "FEED", ">> 15 s safety timeout -> FEED_TIMEOUT_FAULT (hopper empty/jam? press 'r')");
       }
       break;
 
@@ -667,6 +918,70 @@ static void updateFeedStateMachine(unsigned long now) {
       setAuger(false);                     // latched until operator presses 'r'
       feedRequested = false;                // drop any queued requests until cleared
       break;
+  }
+}
+
+// ============================================================================
+// 9b) HX711 HEALTH MONITOR (logging only — does NOT change how the scale is
+//     read). Evaluated once per second through two FlapGuards: bad raw data /
+//     stale samples, and persistent !is_ready(). Faults need FLAP_BAD_ON
+//     consecutive bad evals, recovery needs FLAP_RECOVER_GOOD good evals, and
+//     oscillation collapses into one "unstable" line — so DT flapping never
+//     spams the log.
+// ============================================================================
+static FlapGuard scaleDataGuard;    // no-data / stale raw readings
+static FlapGuard scaleReadyGuard;   // persistent HX711 !is_ready()
+
+static bool scaleRawIsBad(long raw) {
+  // 0 = all-zeros, -1 = all-ones (the HX711 no-data signature), and any
+  // positive 2^n - 1 pattern (255, 4095, 0x1FFFFF = 2097151, ...) is the
+  // signature of a floating/mid-supply DT line. Logging only — the raw value
+  // is still passed through to updateBowlWeight() and /telemetry unchanged.
+  return raw == 0L || raw == -1L || (raw > 0L && (raw & (raw + 1L)) == 0L);
+}
+
+static void updateSensorHealth(unsigned long now) {
+  static unsigned long lastEvalMs = 0;
+  if ((now - lastEvalMs) < 1000UL) return;
+  lastEvalMs = now;
+
+  const bool ready      = scale.is_ready();
+  const bool haveSample = (lastScaleReadMs != 0UL);
+  // Bad data = we have samples but none are fresh (scaleOk = <=500 ms old),
+  // or the latest raw is a floating-line pattern. Never-sampled is neutral:
+  // readiness is judged by the ready guard instead.
+  const bool dataBad    = haveSample && (!scaleOk || scaleRawIsBad(lastScaleRaw));
+
+  switch (flapEval(scaleDataGuard, dataBad, now)) {
+    case FLAP_FAULT:
+      logf(LOG_WARN, "SCALE", ">> FAULT no data (check DT=P%d SCK=P%d, power)",
+           PIN_HX711_DT, PIN_HX711_SCK);
+      break;
+    case FLAP_RECOVER:
+      logf(LOG_INFO, "SCALE", ">> recovered raw=%ld (%.1f g)",
+           lastScaleRaw, (double)bowlGrams);
+      break;
+    case FLAP_UNSTABLE:
+      logf(LOG_WARN, "SCALE", ">> unstable (flapping x%u in 60 s)",
+           (unsigned)scaleDataGuard.flapCount);
+      break;
+    default: break;
+  }
+
+  switch (flapEval(scaleReadyGuard, !ready, now)) {
+    case FLAP_FAULT:
+      logf(LOG_WARN, "SCALE", "HX711 NOT_READY (check DT=P%d SCK=P%d, power)",
+           PIN_HX711_DT, PIN_HX711_SCK);
+      break;
+    case FLAP_RECOVER:
+      logf(LOG_INFO, "SCALE", ">> HX711 ready again (DT=P%d SCK=P%d)",
+           PIN_HX711_DT, PIN_HX711_SCK);
+      break;
+    case FLAP_UNSTABLE:
+      logf(LOG_WARN, "SCALE", ">> ready-state unstable (flapping x%u in 60 s)",
+           (unsigned)scaleReadyGuard.flapCount);
+      break;
+    default: break;
   }
 }
 
@@ -734,43 +1049,91 @@ static SystemTelemetry buildTelemetry() {
 // 11c) SUPABASE REST: PUSH TELEMETRY
 // ============================================================================
 
-// Rate limiter for repetitive cloud I/O status lines (runs on the cloud task
-// only — single-threaded, no locking needed). Prints the first result
-// immediately, any HTTP-code or OK/FAIL transition immediately (including
-// recovery), and repeats an unchanged failure at most every
-// NET_FAIL_REPEAT_MS. Returns true when a line was actually printed.
+// Rate limiter + change detector for the Supabase HTTP channels (runs on the
+// cloud task only — single-threaded, no locking needed). Policy:
+//   - first result and every OK<->FAIL / HTTP-code change prints immediately
+//   - an unchanged failure only increments failCount (shown in the status
+//     table) and re-prints a "still failing" reminder at most every
+//     LOG_REMIND_INTERVAL_MS
+//   - recovery (FAIL -> OK) always prints
+// The first HTTP 401 additionally prints a one-time auth hint.
 struct NetReportState {
-  bool           printed    = false;
-  int            lastCode   = 0;
-  bool           lastOk     = false;
-  bool           failActive = false;
-  unsigned long  lastPrintMs = 0;
+  bool           printed      = false;
+  int            lastCode     = 0;
+  bool           lastOk       = false;
+  bool           failActive   = false;
+  unsigned long  lastOkMs     = 0;   // last verified-OK time (0 = never)
+  unsigned long  failSinceMs  = 0;
+  unsigned long  lastRemindMs = 0;
+  uint32_t       failCount    = 0;
 };
 static NetReportState netPatchState;   // device_state telemetry PATCH
 static NetReportState netGetState;     // pending-commands GET
+static NetReportState netEndpointState;// sync_device_endpoint RPC
+static bool           cloudAuthHintPrinted = false;
+
+static void maybePrintAuthHint(int httpCode) {
+  if (httpCode == 401 && !cloudAuthHintPrinted) {
+    cloudAuthHintPrinted = true;
+    logf(LOG_WARN, "CLOUD", ">> Cloud auth rejected: anon apikey only (no JWT). Local mode unaffected.");
+  }
+}
 
 static bool reportNetResult(const char* label, int httpCode, bool ok, NetReportState& s) {
   const unsigned long now = millis();
-  const bool changed    = s.printed && (httpCode != s.lastCode || ok != s.lastOk);
-  const bool repeatFail = s.printed && !ok && !changed &&
-                          ((now - s.lastPrintMs) >= NET_FAIL_REPEAT_MS);
-  if (!s.printed || changed || repeatFail) {
-    if (s.printed && s.failActive && ok) {
-      Serial.printf("[NET] %s recovered -> HTTP %d OK\n", label, httpCode);
+  if (!s.printed) {
+    s.printed      = true;
+    s.lastCode     = httpCode;
+    s.lastOk       = ok;
+    s.failActive   = !ok;
+    s.lastRemindMs = now;
+    if (ok) {
+      s.lastOkMs   = now;
+      s.failCount  = 0;
     } else {
-      Serial.printf("[NET] %s -> HTTP %d %s\n", label, httpCode, ok ? "OK" : "FAIL");
+      s.failCount    = 1;
+      s.failSinceMs  = now;
     }
-    s.printed     = true;
-    s.lastCode    = httpCode;
-    s.lastOk      = ok;
-    s.failActive  = !ok;
-    s.lastPrintMs = now;
+    if (!ok) {
+      logf(LOG_WARN, "CLOUD", "%s -> HTTP %d FAIL (first failure)", label, httpCode);
+      maybePrintAuthHint(httpCode);
+    } else {
+      logf(LOG_INFO, "CLOUD", ">> %s -> HTTP %d OK", label, httpCode);
+    }
     return true;
+  }
+  if (httpCode != s.lastCode || ok != s.lastOk) {
+    s.lastCode = httpCode;
+    s.lastOk   = ok;
+    if (ok) {
+      s.failActive = false;
+      s.lastOkMs   = now;
+      s.failCount  = 0;
+      logf(LOG_INFO, "CLOUD", ">> %s recovered -> HTTP %d OK", label, httpCode);
+    } else {
+      s.failActive   = true;
+      s.failCount    = 1;
+      s.failSinceMs  = now;
+      s.lastRemindMs = now;
+      logf(LOG_WARN, "CLOUD", ">> %s -> HTTP %d FAIL", label, httpCode);
+      maybePrintAuthHint(httpCode);
+    }
+    return true;
+  }
+  if (!ok) {
+    s.failCount++;
+    if ((now - s.lastRemindMs) >= LOG_REMIND_INTERVAL_MS) {
+      s.lastRemindMs = now;
+      logf(LOG_WARN, "CLOUD", "still failing: %s HTTP %d x%lu, %lu min",
+           label, httpCode, (unsigned long)s.failCount,
+           (now - s.failSinceMs) / 60000UL);
+      return true;
+    }
   }
   return false;
 }
 
-static void supabasePushTelemetry(const SystemTelemetry& t, bool quiet) {
+static void supabasePushTelemetry(const SystemTelemetry& t) {
   if (!wifiConnected || !SUPABASE_REST_HOST) return;
 
   const char* hopperStatus;
@@ -837,11 +1200,13 @@ doc["last_seen"] = (t_now > 1700000000) ? String(timeBuf) : String("2026-11-27T0
   int httpCode = http.PATCH(json);
   const bool patchOk = (httpCode > 0 && (httpCode == 200 || httpCode == 204));
 
-  // Rate-limited status line: first result / status change / recovery print
-  // immediately; an unchanged failure repeats at most every NET_FAIL_REPEAT_MS.
-  if (reportNetResult("PATCH device_state", httpCode, patchOk, netPatchState) &&
-      !quiet && httpCode <= 0) {
-    Serial.printf("[NET] PATCH device_state error: %s\n", http.errorToString(httpCode).c_str());
+  // Change-detected status line: first result / status change / recovery print
+  // immediately; an unchanged failure only counts and reminds every
+  // LOG_REMIND_INTERVAL_MS (counter visible in the status table).
+  reportNetResult("PATCH device_state", httpCode, patchOk, netPatchState);
+  if (httpCode <= 0) {
+    logf(LOG_DEBUG, "CLOUD", "PATCH device_state error: %s",
+         http.errorToString(httpCode).c_str());
   }
 
   http.end();
@@ -898,7 +1263,8 @@ static bool requestWaterRefill(char* reason, size_t reasonLen) {
   pumpStartMs = millis();
   waterState  = WATER_REFILLING;
   setPump(true);
-  Serial.println("[WATER - R385 Pump(P13)] Manual refill started");
+  logf(LOG_INFO, "WATER", ">> manual refill started (pump P%d ON, %.1f s bound)",
+       PIN_PUMP, (double)PUMP_REFILL_DURATION_MS / 1000.0);
   snprintf(reason, reasonLen, "accepted");
   return true;
 }
@@ -940,8 +1306,8 @@ static bool storeCommandJournal() {
   if (!journalLoaded) return false;
   size_t written = journalPrefs.putBytes("journal", commandJournal, sizeof(commandJournal));
   if (written != sizeof(commandJournal)) {
-    Serial.printf("[JOURNAL] NVS write FAILED (%u/%u bytes)\n",
-                  (unsigned)written, (unsigned)sizeof(commandJournal));
+    logf(LOG_ERROR, "JOURNAL", "NVS write FAILED (%u/%u bytes)",
+         (unsigned)written, (unsigned)sizeof(commandJournal));
     return false;
   }
   return true;
@@ -959,30 +1325,30 @@ static void loadCommandJournal() {
   NvsGuardStatus nvsGuard;
   nvsGuardGetStatus(&nvsGuard);
   if (nvsGuard.initFailed) {
-    Serial.printf("[JOURNAL] FAULT: default NVS init failed (err=0x%04x, count=%lu, eraseBlocked=%d) - journal DISABLED, storage untouched\n",
-                  (unsigned)nvsGuard.initError, (unsigned long)nvsGuard.initErrorCount,
-                  (int)nvsGuard.eraseBlocked);
+    logf(LOG_ERROR, "JOURNAL", "FAULT: default NVS init failed (err=0x%04x, count=%lu) - journal DISABLED",
+         (unsigned)nvsGuard.initError, (unsigned long)nvsGuard.initErrorCount);
     return;
   }
 
   // begin() itself is fallible (NVS open/commit path): a false return is a
   // storage error, NOT an empty journal — keep the two distinguishable.
   if (!journalPrefs.begin("coopcmd", false)) {
-    Serial.println("[JOURNAL] FAULT: Preferences.begin(\"coopcmd\") failed - journal DISABLED (storage error, not an empty journal)");
+    logf(LOG_ERROR, "JOURNAL", "FAULT: Preferences.begin(coopcmd) failed - journal DISABLED");
     return;
   }
 
   size_t bytes = journalPrefs.getBytesLength("journal");
   if (bytes == sizeof(commandJournal)) {
     journalPrefs.getBytes("journal", commandJournal, sizeof(commandJournal));
-    Serial.println("[JOURNAL] Loaded command records");
+    logf(LOG_INFO, "JOURNAL", ">> loaded command journal");
   } else if (bytes > 0) {
     // Partial/corrupt blob: discard rather than trust half-written state.
-    Serial.printf("[JOURNAL] Corrupt journal blob (%u bytes) - starting empty\n", (unsigned)bytes);
+    logf(LOG_WARN, "JOURNAL", "corrupt journal blob (%u bytes) - starting empty",
+         (unsigned)bytes);
   } else {
     // bytes == 0 after a SUCCESSFUL begin(): the key is genuinely absent
     // (first boot or erased namespace) — distinct from any storage error.
-    Serial.println("[JOURNAL] No stored journal key - starting empty (healthy NVS)");
+    logf(LOG_INFO, "JOURNAL", "no stored journal - starting empty (healthy NVS)");
   }
   // inFlight is RAM-only reconciliation state — always clear on boot so a
   // mid-sync crash cannot wedge entries in the emitted-but-unacked state.
@@ -1058,9 +1424,9 @@ static void journalMarkAcked(const char* id, bool patchOk) {
       (e.state == JOURNAL_RESULT_PENDING_ACK || e.state == JOURNAL_OUTCOME_UNCERTAIN)) {
     e.state = JOURNAL_ACKNOWLEDGED;
     if (!storeCommandJournal()) {
-      Serial.printf("[JOURNAL] WARN: ack persist failed for %s (RAM state kept)\n", id);
+      logf(LOG_WARN, "JOURNAL", "ack persist failed for %s (RAM state kept)", id);
     } else {
-      Serial.printf("[JOURNAL] Command %s acknowledged by Supabase\n", id);
+      logf(LOG_DEBUG, "JOURNAL", "command %s acknowledged by Supabase", id);
     }
   }
 }
@@ -1145,8 +1511,8 @@ static void emitJournalSyncBatch() {
   xQueueSend(resultQueue, &s, 0);
 
   if (emitted > 0 || remaining > 0) {
-    Serial.printf("[JOURNAL] Sync batch: emitted %u, %u still unacknowledged\n",
-                  emitted, remaining);
+    logf(LOG_DEBUG, "JOURNAL", "sync batch: emitted %u, %u unacked",
+         emitted, remaining);
   }
 }
 
@@ -1170,10 +1536,11 @@ static bool sendCommandResult(const char* id, bool executed, const char* reason)
 static void handleQueuedCommand(const CommandMsg& msg) {
   if (msg.origin == CMD_ORIGIN_LOCAL) {
     if (localCommandFind(msg.id) >= 0) {
-      Serial.printf("[LOCAL CMD] Duplicate id=%s -> cached outcome (not re-executed)\n", msg.id);
+      logf(LOG_DEBUG, "CMD", "duplicate local id=%s -> cached outcome", msg.id);
       return;
     }
     LocalCommandRecord& record = localCommandSlot(msg.id);
+    logf(LOG_INFO, "CMD", ">> cmd %s id=%s origin=LOCAL received", msg.type, msg.id);
     strncpy(record.type, msg.type, sizeof(record.type) - 1);
     record.state[0] = '\0';
     record.executed = false;
@@ -1187,8 +1554,9 @@ static void handleQueuedCommand(const CommandMsg& msg) {
     record.executed = executed;
     strncpy(record.reason, reason, sizeof(record.reason) - 1);
     record.updatedMs = millis();
-    Serial.printf("[LOCAL CMD] %s id=%s -> %s (%s)\n", msg.type, msg.id,
-                  record.state, record.reason);
+    logf(executed ? LOG_INFO : LOG_WARN, "CMD",
+         ">> local %s id=%s -> %s (%s)", msg.type, msg.id,
+         record.state, record.reason);
     return;
   }
 
@@ -1201,6 +1569,8 @@ static void handleQueuedCommand(const CommandMsg& msg) {
 
   const bool hasId = (msg.id[0] != '\0');
   const bool isEstop = (strcmp(msg.type, "emergency_stop") == 0);
+  logf(LOG_INFO, "CMD", ">> cmd %s id=%s origin=%s received",
+       msg.type, hasId ? msg.id : "-", commandOriginName(msg.origin));
 
   // Duplicate delivery (PATCH failed earlier, poll overlap, path switch):
   // replay the stored result WITHOUT repeating the physical operation.
@@ -1209,8 +1579,8 @@ static void handleQueuedCommand(const CommandMsg& msg) {
     if (found >= 0) {
       const JournalEntry& e = commandJournal[found];
       sendCommandResult(e.id, e.executed != 0, e.reason);
-      Serial.printf("[CMD] Duplicate %s id=%s -> replayed stored result (%s)\n",
-                    msg.type, msg.id, e.executed ? "done" : "failed");
+      logf(LOG_INFO, "CMD", ">> duplicate %s id=%s -> replayed stored result (%s)",
+           msg.type, msg.id, e.executed ? "done" : "failed");
       return;
     }
   }
@@ -1227,11 +1597,11 @@ static void handleQueuedCommand(const CommandMsg& msg) {
         emergencyStop();
         sendCommandResult(msg.id, true,
           "executed; journal storage exhausted - outcome not durably recorded");
-        Serial.printf("[CMD] ESTOP %s executed unjournaled (journal full)\n", msg.id);
+        logf(LOG_ERROR, "CMD", ">> ESTOP %s executed unjournaled (journal full)", msg.id);
         return;
       }
       sendCommandResult(msg.id, false, "command journal full of unacknowledged entries");
-      Serial.printf("[CMD] Journal full - rejected %s id=%s\n", msg.type, msg.id);
+      logf(LOG_WARN, "CMD", "journal full - rejected %s id=%s", msg.type, msg.id);
       return;
     }
     JournalEntry& e = commandJournal[slot];
@@ -1258,13 +1628,13 @@ static void handleQueuedCommand(const CommandMsg& msg) {
                     : "executed; journal unavailable (NVS fault) - not durably recorded",
                 sizeof(e.reason) - 1);
         sendCommandResult(e.id, true, e.reason);
-        Serial.printf("[CMD] ESTOP %s executed; %s\n", msg.id,
-                      journalLoaded ? "NVS persistence failed" : "journal unavailable (NVS fault)");
+        logf(LOG_ERROR, "CMD", ">> ESTOP %s executed; %s", msg.id,
+             journalLoaded ? "NVS persistence failed" : "journal unavailable (NVS fault)");
         return;
       }
       memset(&e, 0, sizeof(e));   // drop the unpersisted record entirely
       sendCommandResult(msg.id, false, "journal persistence failure");
-      Serial.printf("[CMD] NVS failure - rejected %s id=%s\n", msg.type, msg.id);
+      logf(LOG_ERROR, "CMD", "NVS failure - rejected %s id=%s", msg.type, msg.id);
       return;
     }
 
@@ -1274,9 +1644,11 @@ static void handleQueuedCommand(const CommandMsg& msg) {
     e.executed = executed ? 1 : 0;
     strncpy(e.reason, reason, sizeof(e.reason) - 1);
     if (!storeCommandJournal()) {
-      Serial.printf("[JOURNAL] WARN: result persist failed for %s (RAM state kept)\n", msg.id);
+      logf(LOG_WARN, "JOURNAL", "result persist failed for %s (RAM state kept)", msg.id);
     }
     sendCommandResult(e.id, executed, e.reason);
+    logf(executed ? LOG_INFO : LOG_WARN, "CMD", ">> %s id=%s -> %s (%s)",
+         msg.type, msg.id, executed ? "done" : "failed", reason);
   } else {
     // Sources without a durable ID execute without journaling. Actuating
     // commands should always carry an ID (Phase 2 local HTTP will supply one).
@@ -1285,12 +1657,12 @@ static void handleQueuedCommand(const CommandMsg& msg) {
     // rather than actuating without any record. emergency_stop is exempt —
     // safety always wins, and its outcome is still reported/logged.
     if (!journalLoaded && !isEstop) {
-      Serial.printf("[CMD] Journal unavailable - rejected unjournaled %s (not executed)\n", msg.type);
+      logf(LOG_WARN, "CMD", "journal unavailable - rejected unjournaled %s", msg.type);
       return;
     }
     executed = executeCommandType(msg.type, reason, sizeof(reason));
-    Serial.printf("[CMD] Unjournaled %s -> %s (%s)\n", msg.type,
-                  executed ? "done" : "failed", reason);
+    logf(executed ? LOG_INFO : LOG_WARN, "CMD", ">> unjournaled %s -> %s (%s)",
+         msg.type, executed ? "done" : "failed", reason);
   }
 }
 
@@ -1363,7 +1735,7 @@ static bool submitCommandToLoop(const char* id, const char* type, uint8_t origin
     estopOverflowOrigin = origin;
     estopOverflowPending = true;
     portEXIT_CRITICAL(&estopOverflowMux);
-    Serial.printf("[NET] estopQueue full - estop %s parked in overflow slot\n", id);
+    logf(LOG_WARN, "NET", "estopQueue full - estop %s parked in overflow slot", id);
     return true;   // handleQueuedCommand will still produce a result
   }
 
@@ -1371,7 +1743,7 @@ static bool submitCommandToLoop(const char* id, const char* type, uint8_t origin
     return true;
   }
 
-  Serial.printf("[NET] Command queue overflow - dropped %s id=%s\n", type, id);
+  logf(LOG_WARN, "NET", "command queue overflow - dropped %s id=%s", type, id);
   return false;
 }
 
@@ -1489,8 +1861,8 @@ static bool patchCommandStatus(const char* cmdId, const char* status, const char
     }
   }
 
-  Serial.printf("[NET] Command %s -> %s (PATCH HTTP %d, verified=%s)\n",
-                cmdId, status, patchCode, confirmed ? "yes" : "NO");
+  logf(LOG_DEBUG, "CLOUD", "command %s -> %s (PATCH HTTP %d, verified=%s)",
+       cmdId, status, patchCode, confirmed ? "yes" : "NO");
 
   patchHttp.end();
   patchClient.stop();
@@ -1510,7 +1882,7 @@ static void sendJournalAck(const char* id, bool patchOk) {
 
 // GET pending commands, dispatch each to loopTask, await result, PATCH status.
 // Runs entirely on the cloud task; actuators are never touched here.
-static void supabasePollCommands(bool quiet) {
+static void supabasePollCommands() {
   if (!wifiConnected || !SUPABASE_REST_HOST || !commandQueue) return;
 
   String url = String("https://") + SUPABASE_REST_HOST +
@@ -1529,7 +1901,7 @@ static void supabasePollCommands(bool quiet) {
 
   int httpCode = http.GET();
 
-  // Rate-limited status line (same policy as the telemetry PATCH above).
+  // Change-detected status (first result / transition / 60 s reminder).
   reportNetResult("GET commands", httpCode, httpCode == 200, netGetState);
 
   if (httpCode != 200) {
@@ -1545,7 +1917,7 @@ static void supabasePollCommands(bool quiet) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload);
   if (err) {
-    Serial.printf("[NET] Failed to parse commands JSON: %s\n", err.c_str());
+    logf(LOG_WARN, "CLOUD", "failed to parse commands JSON: %s", err.c_str());
     return;
   }
 
@@ -1554,9 +1926,7 @@ static void supabasePollCommands(bool quiet) {
     const char* cmdType = cmd["type"] | "";
     const char* cmdId   = cmd["id"] | "";
 
-    if (!quiet) {
-      Serial.printf("[NET] Remote command: type=%s id=%s\n", cmdType, cmdId);
-    }
+    logf(LOG_DEBUG, "CLOUD", "remote command: type=%s id=%s", cmdType, cmdId);
 
     if (!submitCommandToLoop(cmdId, cmdType)) {
       // Queue overflow: report failure immediately. For estop the physical
@@ -1577,7 +1947,7 @@ static void supabasePollCommands(bool quiet) {
       // true outcome; leaving the row 'pending' means the next poll redelivers
       // it and the journal replays the stored result — no blind re-execution,
       // no false terminal failure.
-      Serial.printf("[NET] Command %s: no controller response - left pending for journal replay\n", cmdId);
+      logf(LOG_WARN, "CLOUD", "command %s: no controller response - left pending", cmdId);
     }
   }
 }
@@ -1601,8 +1971,8 @@ static bool reportStoredResult(const CommandResult& r) {
     if (strcmp(curStatus, "pending") != 0) {
       // Terminal but different (e.g. manually set): journal is authoritative
       // for what the device did — fall through to correcting PATCH.
-      Serial.printf("[NET] Command %s status mismatch (db=%s want=%s) - correcting\n",
-                    r.id, curStatus, intended);
+      logf(LOG_WARN, "CLOUD", "command %s status mismatch (db=%s want=%s) - correcting",
+           r.id, curStatus, intended);
     }
   }
   // curStatus empty => GET failed or row missing; still attempt the PATCH —
@@ -1674,7 +2044,7 @@ static bool flushJournalSyncResults() {
   }
 
   if (complete) {
-    Serial.println("[NET] journal_sync: reconciliation cycle complete");
+    logf(LOG_DEBUG, "JOURNAL", ">> journal_sync reconciliation cycle complete");
   }
   return complete;
 }
@@ -1691,14 +2061,12 @@ static void supabaseSyncTick() {
   lastSupabaseSyncMs = now;
   syncCount++;
 
-  bool quiet = (BARE_BOARD_CLOUD_TEST == 1);
-
   // Take the freshest replaceable snapshot produced by loopTask. If none has
   // arrived yet (early boot), skip telemetry this cycle — never fabricate one.
   SystemTelemetry snap;
   if (telemetryQueue &&
       xQueueReceive(telemetryQueue, &snap, pdMS_TO_TICKS(20)) == pdPASS) {
-    supabasePushTelemetry(snap, quiet);
+    supabasePushTelemetry(snap);
   }
 
   // Periodic journal reconciliation: first tick after connect, then every
@@ -1707,7 +2075,7 @@ static void supabaseSyncTick() {
     flushJournalSyncResults();
   }
 
-  supabasePollCommands(quiet);
+  supabasePollCommands();
 }
 
 // Push the device endpoint (local_api_token + last_local_ip/port) to the
@@ -1738,13 +2106,10 @@ static bool supabaseSyncDeviceEndpoint() {
   http.addHeader("apikey", SUPABASE_ANON_KEY);
   http.addHeader("Content-Type", "application/json");
 
-  int httpCode = http.POST(body);
+  const int httpCode = http.POST(body);
   const bool ok = (httpCode == 200);
-  if (ok) {
-    Serial.println("[NET] Device endpoint synced to Supabase");
-  } else {
-    Serial.printf("[NET] sync_device_endpoint HTTP %d\n", httpCode);
-  }
+  // Change-detected like the other cloud channels; success is quiet on repeat.
+  reportNetResult("endpoint sync", httpCode, ok, netEndpointState);
   http.end();
   client.stop();
   return ok;
@@ -1753,7 +2118,7 @@ static bool supabaseSyncDeviceEndpoint() {
 // Dedicated FreeRTOS task: all cloud I/O lives here so multi-second TLS/HTTP
 // operations can never stall the hardware-control loop.
 static void supabaseTask(void* /*param*/) {
-  Serial.println("[NET] Cloud sync task started");
+  logf(LOG_INFO, "NET", "cloud sync task started");
   bool endpointSyncDone = false;
   for (;;) {
     if (WiFi.status() == WL_CONNECTED && SUPABASE_REST_HOST) {
@@ -1819,66 +2184,63 @@ static void initLocalAuthToken() {
   persistLocalToken();
 }
 
-// True when s is exactly 32 lowercase/uppercase hex chars.
-static bool isHex32Token(const char* s) {
-  if (strlen(s) != 32) return false;
-  for (size_t i = 0; i < 32; i++) {
-    char c = s[i];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-          (c >= 'A' && c <= 'F'))) {
-      return false;
+// Open the 30 s offline LAN pairing window. Single entry point for every
+// trigger (Serial 'p', physical button) so the window state, expiry, and
+// logging stay consistent.
+static void openPairingWindow(const char* source) {
+  pairingActive = true;
+  pairingExpiresMs = millis() + PAIRING_WINDOW_MS;
+  logf(LOG_INFO, "AUTH", ">> pairing window open for 30 s (%s)", source);
+}
+
+// Non-blocking debounced poll of the physical pairing button (active LOW).
+// Edge-triggered: one press opens the window once; the button must return
+// HIGH before it can trigger again.
+static void updatePairingButton(unsigned long now) {
+  const uint8_t raw = (uint8_t)digitalRead(PIN_PAIR_BUTTON);
+  const bool pressed = (raw == LOW);
+
+  if (pressed != pairButtonLastRaw) {
+    pairButtonLastRaw = raw;
+    if (pressed) {
+      pairButtonLatched = true;   // candidate press; confirm after debounce
     }
   }
-  return true;
+
+  // Debounce: require the raw level to stay LOW for PAIR_BUTTON_DEBOUNCE_MS
+  // before accepting the press. Implemented as a candidate timer.
+  static unsigned long pressCandidateMs = 0;
+  if (pairButtonLatched && pressed) {
+    if (pressCandidateMs == 0) {
+      pressCandidateMs = now;
+    } else if ((unsigned long)(now - pressCandidateMs) >= PAIR_BUTTON_DEBOUNCE_MS) {
+      openPairingWindow("button");
+      pairButtonLatched = false;
+      pressCandidateMs = 0;
+    }
+  } else if (!pressed) {
+    pairButtonLatched = false;
+    pressCandidateMs = 0;
+  }
 }
 
 // POST /v1/pair — only reachable while the 30 s pairing window is open
-// (opened by the Serial 'p' command). Deliberately NOT gated by
-// isLocalRequestAuthorized: pairing exists to distribute the token.
+// (opened by the Serial 'p' command or the physical pairing button). Deliberately
+// NOT gated by isLocalRequestAuthorized: pairing exists to distribute the token.
+// Every successful pairing rotates to a fresh random 32-hex token — caller-
+// supplied tokens are ignored so each physical session gets a new secret.
 static void handlePair() {
   if (!pairingActive) {
     httpServer.send(403, "application/json", "{\"error\":\"pairing_closed\"}");
     return;
   }
 
-  String body = httpServer.arg("plain");
-  if (body.length() == 0 && httpServer.client().available() > 0) {
-    while (httpServer.client().available()) {
-      body += (char)httpServer.client().read();
-      if (body.length() > 256) break;
-    }
-  }
-
-  const char* requested = nullptr;
-  if (body.length() > 0) {
-    if (body.length() > 256) {
-      httpServer.send(400, "application/json", "{\"error\":\"payload_too_large\"}");
-      return;
-    }
-    JsonDocument doc;
-    if (deserializeJson(doc, body)) {
-      httpServer.send(400, "application/json", "{\"error\":\"invalid_json\"}");
-      return;
-    }
-    requested = doc["token"] | "";
-    if (strlen(requested) > 0 && !isHex32Token(requested)) {
-      httpServer.send(400, "application/json", "{\"error\":\"invalid_token\"}");
-      return;
-    }
-  }
-
-  if (requested != nullptr && strlen(requested) > 0) {
-    strncpy(activeLocalToken, requested, sizeof(activeLocalToken) - 1);
-    activeLocalToken[sizeof(activeLocalToken) - 1] = '\0';
-  } else {
-    generateLocalTokenHex();
-  }
-
+  generateLocalTokenHex();
   persistLocalToken();
-  pairingActive = false;
+  pairingActive = false;   // close the window immediately — no second phone can hijack the session
   deviceEndpointSyncPending = true;   // push the new token + IP to Supabase
 
-  Serial.println("[AUTH] LAN pairing completed - new local API token issued");
+  logf(LOG_INFO, "AUTH", ">> LAN pairing completed - new local API token issued");
 
   JsonDocument doc;
   doc["api_version"] = "v1";
@@ -1894,7 +2256,7 @@ static bool isLocalRequestAuthorized() {
   if (activeLocalToken[0] == '\0') {
     if (!localAuthWarningLogged) {
       localAuthWarningLogged = true;
-      Serial.println("[HTTP] WARNING: local API token is empty - local command endpoints are unauthenticated");
+      logf(LOG_WARN, "HTTP", "local API token is empty - local endpoints unauthenticated");
     }
     return true;
   }
@@ -1932,9 +2294,13 @@ static void startMdnsAdvertising() {
     MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
     MDNS.addServiceTxt("http", "tcp", "device_id", DEVICE_ID);
     mdnsStarted = true;
-    Serial.println("[mDNS] Advertising http://coopcontrol.local");
+    const String ip = WiFi.localIP().toString();
+    if (ip != lastMdnsIp) {   // log once, or again only when the address changes
+      lastMdnsIp = ip;
+      logf(LOG_INFO, "NET", ">> mDNS advertising http://coopcontrol.local (%s)", ip.c_str());
+    }
   } else {
-    Serial.println("[mDNS] Failed to advertise coopcontrol.local");
+    logf(LOG_WARN, "NET", "mDNS advertise coopcontrol.local FAILED");
   }
 }
 
@@ -1943,9 +2309,11 @@ static void startMdnsAdvertising() {
 static void buildAnnouncePayload(char* buf, size_t len) {
   snprintf(buf, len,
            "{\"type\":\"coopcontrol_announce\",\"device_id\":\"%s\","
-           "\"ip\":\"%s\",\"port\":%u,\"firmware\":\"%s\"}",
+           "\"ip\":\"%s\",\"port\":%u,\"firmware\":\"%s\","
+           "\"pairing_open\":%s}",
            DEVICE_ID, WiFi.localIP().toString().c_str(),
-           (unsigned)HTTP_SERVER_PORT, FIRMWARE_VERSION);
+           (unsigned)HTTP_SERVER_PORT, FIRMWARE_VERSION,
+           pairingActive ? "true" : "false");
 }
 
 static void broadcastDiscoveryAnnounce() {
@@ -1987,8 +2355,8 @@ static void handleUdpDiscovery(unsigned long now) {
 
     if (strstr(buf, "COOPCONTROL_DISCOVER") != nullptr ||
         strstr(buf, "\"discover\"") != nullptr) {
-      Serial.printf("[DISC] Probe from %s:%u\n",
-                    remoteIp.toString().c_str(), remotePort);
+      logf(LOG_DEBUG, "DISC", "probe from %s:%u",
+           remoteIp.toString().c_str(), remotePort);
       replyDiscoveryAnnounce(remoteIp, remotePort);
     }
   }
@@ -2008,6 +2376,7 @@ static void handleHealth() {
   doc["uptime_s"]     = (uint32_t)(millis() / 1000UL);
   doc["firmware"]     = FIRMWARE_VERSION;
   doc["auth_required"] = (activeLocalToken[0] != '\0');
+  doc["pairing_open"]  = pairingActive;
   doc["wifi"]         = (WiFi.status() == WL_CONNECTED) ? "connected" : "disconnected";
   doc["rssi"]         = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
   time_t tnow = time(nullptr);
@@ -2154,8 +2523,8 @@ static void handlePostCommand() {
     }
   }
   if (body.length() > 512) {
-    Serial.printf("[HTTP] POST /v1/commands payload too large: %u bytes\n",
-                  (unsigned)body.length());
+    logf(LOG_WARN, "HTTP", "POST /v1/commands payload too large: %u bytes",
+         (unsigned)body.length());
     httpServer.send(413, "application/json", "{\"error\":\"payload_too_large\"}");
     return;
   }
@@ -2163,8 +2532,8 @@ static void handlePostCommand() {
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, body);
   if (error) {
-    Serial.printf("[HTTP] POST /v1/commands invalid JSON (%s), body length=%u\n",
-                  error.c_str(), (unsigned)body.length());
+    logf(LOG_WARN, "HTTP", "POST /v1/commands invalid JSON (%s), len=%u",
+         error.c_str(), (unsigned)body.length());
     httpServer.send(400, "application/json", "{\"error\":\"invalid_json\"}");
     return;
   }
@@ -2294,11 +2663,11 @@ static bool storeFeedSchedules(const FeedSchedule* list, uint8_t count) {
   NvsGuardStatus nvsGuard;
   nvsGuardGetStatus(&nvsGuard);
   if (nvsGuard.initFailed) {
-    Serial.println("[SCHED] FAULT: default NVS init failed - schedule storage DISABLED");
+    logf(LOG_ERROR, "SCHED", "FAULT: default NVS init failed - schedule storage DISABLED");
     return false;
   }
   if (!schedulePrefs.begin("coopsched", false)) {
-    Serial.println("[SCHED] FAULT: Preferences.begin(\"coopsched\") failed");
+    logf(LOG_ERROR, "SCHED", "FAULT: Preferences.begin(coopsched) failed");
     return false;
   }
   const size_t blobBytes = (size_t)count * sizeof(FeedSchedule);
@@ -2307,7 +2676,7 @@ static bool storeFeedSchedules(const FeedSchedule* list, uint8_t count) {
       schedulePrefs.putBytes("sched", list, blobBytes) == blobBytes;
   schedulePrefs.end();
   if (!ok) {
-    Serial.println("[SCHED] NVS write FAILED - schedules kept in RAM only");
+    logf(LOG_ERROR, "SCHED", "NVS write FAILED - schedules kept in RAM only");
   }
   return ok;
 }
@@ -2322,11 +2691,11 @@ static void loadFeedSchedules() {
   NvsGuardStatus nvsGuard;
   nvsGuardGetStatus(&nvsGuard);
   if (nvsGuard.initFailed) {
-    Serial.println("[SCHED] FAULT: default NVS init failed - schedules DISABLED, storage untouched");
+    logf(LOG_ERROR, "SCHED", "FAULT: default NVS init failed - schedules DISABLED");
     return;
   }
   if (!schedulePrefs.begin("coopsched", true)) {
-    Serial.println("[SCHED] FAULT: Preferences.begin(\"coopsched\") read failed - starting empty");
+    logf(LOG_ERROR, "SCHED", "FAULT: Preferences.begin(coopsched) read failed - starting empty");
     feedSchedulesLoaded = true;
     return;
   }
@@ -2335,14 +2704,14 @@ static void loadFeedSchedules() {
   if (count == 0) {
     schedulePrefs.end();
     feedSchedulesLoaded = true;
-    Serial.println("[SCHED] No stored schedules - starting empty (healthy NVS)");
+    logf(LOG_INFO, "SCHED", "no stored schedules - starting empty (healthy NVS)");
     return;
   }
   if (count > MAX_FEED_SCHEDULES || bytes != (size_t)count * sizeof(FeedSchedule)) {
     schedulePrefs.end();
     feedSchedulesLoaded = true;
-    Serial.printf("[SCHED] Corrupt schedule blob (count=%u, bytes=%u) - starting empty\n",
-                  (unsigned)count, (unsigned)bytes);
+    logf(LOG_WARN, "SCHED", "corrupt schedule blob (count=%u, bytes=%u) - starting empty",
+         (unsigned)count, (unsigned)bytes);
     return;
   }
 
@@ -2351,7 +2720,7 @@ static void loadFeedSchedules() {
   schedulePrefs.end();
   if (got != bytes) {
     feedSchedulesLoaded = true;
-    Serial.println("[SCHED] NVS read FAILED - starting empty");
+    logf(LOG_ERROR, "SCHED", "NVS read FAILED - starting empty");
     return;
   }
 
@@ -2363,14 +2732,14 @@ static void loadFeedSchedules() {
     if (feedScheduleValid(tmp[i])) {
       feedSchedules[kept++] = tmp[i];
     } else {
-      Serial.printf("[SCHED] Dropped invalid stored schedule %u (id=\"%s\")\n",
-                    (unsigned)i, tmp[i].id);
+      logf(LOG_WARN, "SCHED", "dropped invalid stored schedule %u (id=\"%s\")",
+           (unsigned)i, tmp[i].id);
     }
   }
   feedScheduleCount   = kept;
   feedSchedulesLoaded = true;
-  Serial.printf("[SCHED] Loaded %u/%u feeding schedules from NVS\n",
-                (unsigned)kept, (unsigned)count);
+  logf(LOG_INFO, "SCHED", ">> loaded %u/%u feeding schedules from NVS",
+       (unsigned)kept, (unsigned)count);
 }
 
 // --- JSON helpers -----------------------------------------------------------
@@ -2541,8 +2910,8 @@ static void handlePutSchedules() {
   memcpy(feedSchedules, tmp, sizeof(tmp));
   feedScheduleCount   = count;
   feedSchedulesLoaded = true;
-  Serial.printf("[SCHED] Schedule list updated via PUT /v1/schedules (%u entries)\n",
-                (unsigned)count);
+  logf(LOG_INFO, "SCHED", ">> schedule list updated via PUT /v1/schedules (%u entries)",
+       (unsigned)count);
 
   sendSchedulesPayload(200);
 }
@@ -2589,15 +2958,15 @@ static void fireScheduledFeed(const FeedSchedule& s, uint32_t minuteKey) {
     char reason[64];
     if (requestFeed(reason, sizeof(reason))) {
       noteFeedTrigger("schedule");
-      Serial.printf("[SCHED] Triggered schedule %s (%s) - %.1f g portion\n",
-                    s.id, s.label[0] != '\0' ? s.label : "-",
-                    (double)s.portion_grams);
+      logf(LOG_INFO, "SCHED", ">> triggered schedule %s (%s) - %.1f g portion",
+           s.id, s.label[0] != '\0' ? s.label : "-",
+           (double)s.portion_grams);
       return;
     }
     snprintf(skipBuf, sizeof(skipBuf), "%s", reason);
     skip = skipBuf;
   }
-  Serial.printf("[SCHED] Skipped schedule %s (%s)\n", s.id, skip);
+  logf(LOG_INFO, "SCHED", "schedule %s skipped (%s)", s.id, skip);
 }
 
 // Called once per loop() pass; internally throttled to 1 Hz and gated on the
@@ -2643,6 +3012,13 @@ static void updateStatusLed(unsigned long now) {
       ledFaultOn = !ledFaultOn;
       digitalWrite(PIN_LED, ledFaultOn ? HIGH : LOW);
     }
+  } else if (pairingActive) {
+    // 4 Hz fast blink while the pairing window is open (button/serial 'p')
+    if ((now - lastLedToggleMs) >= LED_PAIRING_TOGGLE_MS) {
+      lastLedToggleMs = now;
+      ledFaultOn = !ledFaultOn;
+      digitalWrite(PIN_LED, ledFaultOn ? HIGH : LOW);
+    }
   } else {
     ledFaultOn = false;
     digitalWrite(PIN_LED, busy ? HIGH : LOW);   // solid ON while an actuator runs
@@ -2650,126 +3026,269 @@ static void updateStatusLed(unsigned long now) {
 }
 
 // ============================================================================
-// 13) STATUS LINE (every STATUS_PRINT_INTERVAL_MS)
+// 13) STATUS TABLE — one compact ASCII snapshot replacing the old [STATUS]
+//     line and the 9-line [DIAG] block. Printed on 'd', once after boot, and
+//     every STATUS_TABLE_INTERVAL_MS (independent of BARE_BOARD_CLOUD_TEST).
+//     All 11 lines are rendered into ONE buffer and written with ONE
+//     Serial.write under a single mutex hold, so no event line can split it.
 // ============================================================================
-static void printStatusLine(unsigned long now) {
-  if ((now - lastStatusPrintMs) < STATUS_PRINT_INTERVAL_MS) return;
-  lastStatusPrintMs = now;
+static constexpr uint8_t STATUS_TABLE_LINES = 11;   // header + 9 rows + footer
 
-  SystemTelemetry t = buildTelemetry();
+// idx 0..10 -> header, Wi-Fi, Cloud, Scale, Hopper, Reservoir, Tray, Pump,
+// Auger, Safety(+Pairing), footer. Formatters live in serial_fmt.h.
+static void statusTableLine(uint8_t idx, char* out, size_t n) {
+  switch (idx) {
+    case 0: {
+      char ts[16];
+      logTimestamp(ts, sizeof(ts));
+      tableHeaderLine(out, n, ts);
+      break;
+    }
 
-  char hopperBuf[24];
-  if (t.hopperCm >= 0.0f) {
-    snprintf(hopperBuf, sizeof(hopperBuf), "%.1fcm(%.0f%%)", t.hopperCm, t.hopperPercent);
-  } else {
-    snprintf(hopperBuf, sizeof(hopperBuf), "--.-cm(--%%)");
+    case 1: {   // Wi-Fi
+      const bool up = (WiFi.status() == WL_CONNECTED);
+      char det[56];
+      if (up) {
+        snprintf(det, sizeof(det), "%s  %d dBm  NTP: %s",
+                 WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                 timeIsSynced() ? "yes" : "no");
+      } else {
+        snprintf(det, sizeof(det), "down  NTP: %s", timeIsSynced() ? "yes" : "no");
+      }
+      tableRow(out, n, "Wi-Fi", up ? "OK" : "DOWN", det);
+      break;
+    }
+
+    case 2: {   // Cloud: worst failing channel wins; counters from NetReportState
+      const NetReportState* worst = nullptr;
+      const char* wname = "";
+      if (netGetState.failActive) {
+        worst = &netGetState; wname = "GET";
+      } else if (netPatchState.failActive) {
+        worst = &netPatchState; wname = "PATCH";
+      } else if (netEndpointState.failActive) {
+        worst = &netEndpointState; wname = "EP";
+      }
+      char det[64];
+      if (worst) {
+        char lastok[16];
+        if (worst->lastOkMs == 0) {
+          snprintf(lastok, sizeof(lastok), "never");
+        } else {
+          snprintf(lastok, sizeof(lastok), "%lum",
+                   (millis() - worst->lastOkMs) / 60000UL);
+        }
+        snprintf(det, sizeof(det), "%s HTTP %d x%lu (lastOK %s) | ep:%s",
+                 wname, worst->lastCode, (unsigned long)worst->failCount,
+                 lastok, netEndpointState.failActive ? "FAIL" : "OK");
+      } else {
+        // WAIT until the first real HTTP result — "OK" before any request
+        // would be a lie (the boot table used to show Cloud OK prematurely).
+        const bool anyResult = netGetState.printed || netPatchState.printed ||
+                               netEndpointState.printed;
+        if (!anyResult) {
+          snprintf(det, sizeof(det), "no cloud request yet");
+        } else {
+          snprintf(det, sizeof(det), "GET/PATCH/EP OK");
+        }
+        tableRow(out, n, "Cloud", anyResult ? "OK" : "WAIT", det);
+        break;
+      }
+      tableRow(out, n, "Cloud", worst ? "FAIL" : "OK", det);
+      break;
+    }
+
+    case 3: {   // Scale (HX711 bowl)
+      char det[64];
+      det[0] = '\0';
+      const char* st;
+      const unsigned flaps =
+          (unsigned)scaleDataGuard.flapCount + (unsigned)scaleReadyGuard.flapCount;
+      const bool dataBadNow = scaleDataGuard.badStreak >= FLAP_BAD_ON;
+      const bool rdyBadNow  = scaleReadyGuard.badStreak >= FLAP_BAD_ON;
+      const bool suppressed = scaleDataGuard.suppressed || scaleReadyGuard.suppressed;
+      // badStreak >= FLAP_BAD_ON means the last evals were still bad even
+      // while the guard suppresses log lines — don't mask a live fault.
+      if (suppressed && !dataBadNow && !rdyBadNow) {
+        st = "FLAP";
+        snprintf(det, sizeof(det), "unstable flaps=%u/60s", flaps);
+      } else if (scaleDataGuard.badReported ||
+                 (scaleDataGuard.suppressed && dataBadNow)) {
+        st = "FAULT";
+        snprintf(det, sizeof(det), "no data (DT=P%d SCK=P%d)",
+                 PIN_HX711_DT, PIN_HX711_SCK);
+      } else if (scaleReadyGuard.badReported ||
+                 (scaleReadyGuard.suppressed && rdyBadNow)) {
+        st = "NOT_RDY";
+        snprintf(det, sizeof(det), "HX711 not ready");
+      } else if (lastScaleReadMs == 0UL) {
+        st = "WAIT";
+        snprintf(det, sizeof(det), "no sample yet");
+      } else if (!scaleOk) {
+        st = "NO_DATA";
+        snprintf(det, sizeof(det), "stale sample");
+      } else if (scaleRawIsBad(lastScaleRaw)) {
+        // Suspect pattern seen but fault not latched yet (< FLAP_BAD_ON evals)
+        st = "SUSPECT";
+        snprintf(det, sizeof(det), "raw=%ld (float line?)", lastScaleRaw);
+      } else {
+        st = "OK";
+        snprintf(det, sizeof(det), "%.1f g", (double)bowlGrams);
+      }
+      if (!SCALE_CALIBRATED && strlen(det) + 6 < sizeof(det)) {
+        strncat(det, " UNCAL", sizeof(det) - strlen(det) - 1);
+      }
+      if (flaps > 0 && strlen(det) + 10 < sizeof(det)) {
+        char fb[16];
+        snprintf(fb, sizeof(fb), " flaps=%u", flaps);
+        strncat(det, fb, sizeof(det) - strlen(det) - 1);
+      }
+      tableRow(out, n, "Scale", st, det);
+      break;
+    }
+
+    case 4: {   // Hopper (HC-SR04)
+      char det[64];
+      const char* st;
+      if (!hopperCycleDone) {
+        st = "WAIT";
+        snprintf(det, sizeof(det), "no cycle yet");
+      } else if (hopperGuard.suppressed &&
+                 hopperGuard.badStreak < FLAP_BAD_ON) {
+        st = "FLAP";
+        snprintf(det, sizeof(det), "unstable flaps=%u/60s",
+                 (unsigned)hopperGuard.flapCount);
+      } else if (hopperGuard.badReported || hopperGuard.suppressed) {
+        st = "FAULT";
+        snprintf(det, sizeof(det), "%u/3 pings (TRIG=P%d ECHO=P%d)",
+                 (unsigned)hopperLastCycleValid, PIN_TRIG, PIN_ECHO);
+      } else if (hopperLastCycleValid < 3) {
+        // Degraded but not yet latched as a fault
+        st = "WARN";
+        snprintf(det, sizeof(det), "%u/3 pings (TRIG=P%d ECHO=P%d)",
+                 (unsigned)hopperLastCycleValid, PIN_TRIG, PIN_ECHO);
+      } else {
+        st = "OK";
+        snprintf(det, sizeof(det), "%.1f cm / %.0f%%",
+                 (double)hopperCm, (double)hopperPercent);
+      }
+      if (hopperGuard.flapCount > 0 && strlen(det) + 10 < sizeof(det)) {
+        char fb[16];
+        snprintf(fb, sizeof(fb), " flaps=%u", (unsigned)hopperGuard.flapCount);
+        strncat(det, fb, sizeof(det) - strlen(det) - 1);
+      }
+      tableRow(out, n, "Hopper", st, det);
+      break;
+    }
+
+    case 5: {   // Reservoir float (P25)
+      char det[24];
+      const bool empty = reservoirIsEmpty();
+      snprintf(det, sizeof(det), "float P%d %s", PIN_FLOAT_RESERVOIR,
+               empty ? "LOW" : "HIGH");
+      tableRow(out, n, "Reservoir", empty ? "EMPTY" : "WATER", det);
+      break;
+    }
+
+    case 6: {   // Tray float (P19)
+      char det[24];
+      const bool low = trayIsLow();
+      snprintf(det, sizeof(det), "float P%d %s", PIN_FLOAT_TRAY,
+               low ? "LOW" : "HIGH");
+      tableRow(out, n, "Tray", low ? "LOW" : "WATER", det);
+      break;
+    }
+
+    case 7: {   // Pump (P13)
+      char det[56];
+      snprintf(det, sizeof(det), "water=%s mode=%s",
+               waterStateName(waterState), waterModeName(waterState));
+      tableRow(out, n, "Pump", digitalRead(PIN_PUMP) ? "ON" : "OFF", det);
+      break;
+    }
+
+    case 8: {   // Auger (P14)
+      char det[24];
+      snprintf(det, sizeof(det), "feed=%s", feedStateName(feedState));
+      tableRow(out, n, "Auger", digitalRead(PIN_AUGER) ? "ON" : "OFF", det);
+      break;
+    }
+
+    case 9: {   // Safety + pairing
+      char det[72];
+      det[0] = '\0';
+      strncat(det, estopLatched ? "estop=YES " : "estop=no ",
+              sizeof(det) - strlen(det) - 1);
+      char faults[40];
+      faults[0] = '\0';
+      if (estopLatched)                                 strncat(faults, "E-STOP ",    sizeof(faults) - strlen(faults) - 1);
+      if (waterState == WATER_PUMP_TIMEOUT_FAULT)       strncat(faults, "PUMP_TMO ",  sizeof(faults) - strlen(faults) - 1);
+      if (waterState == WATER_TANK_EMPTY_LOCKOUT)       strncat(faults, "RES_LOCK ",  sizeof(faults) - strlen(faults) - 1);
+      if (feedState  == FEED_TIMEOUT_FAULT)             strncat(faults, "FEED_TMO",   sizeof(faults) - strlen(faults) - 1);
+      if (faults[0] == '\0') strncpy(faults, "none", sizeof(faults) - 1);
+      faults[sizeof(faults) - 1] = '\0';
+      strncat(det, "faults=", sizeof(det) - strlen(det) - 1);
+      strncat(det, faults, sizeof(det) - strlen(det) - 1);
+      strncat(det, pairingActive ? "  Pairing: OPEN" : "  Pairing: closed",
+              sizeof(det) - strlen(det) - 1);
+      const bool hasFault = estopLatched ||
+                            waterState == WATER_PUMP_TIMEOUT_FAULT ||
+                            waterState == WATER_TANK_EMPTY_LOCKOUT ||
+                            feedState  == FEED_TIMEOUT_FAULT;
+      tableRow(out, n, "Safety", hasFault ? "FAULT" : "OK", det);
+      break;
+    }
+
+    default:   // idx 10 -> footer
+      tableFooterLine(out, n);
+      break;
   }
-
-  // Debounced stable states decide the human-readable tags — matches what the
-  // state machines actually act on.
-  // Suppress STATUS line in BARE_BOARD_CLOUD_TEST mode for quiet logs
-  if (!(BARE_BOARD_CLOUD_TEST == 1)) {
-    Serial.printf("[STATUS] Auger(P14):%s | Pump(P13):%s | ReservoirFloat(P25):%s | TrayFloat(P19):%s | HopperHCSR04(P27/26):%s | BowlHX711(P16/4):%.1fg\n",
-                feedStateName(t.feedState),
-                waterStateName(t.waterState),
-                t.reservoirEmpty ? "LOW[EMPTY]"     : "HIGH[WATER]",
-                t.trayLow ? "LOW[REFILL]" : "HIGH[FULL]",
-                hopperBuf,
-                t.bowlGrams);
 }
 
-// ============================================================================
-}  // closes printStatusLine function
+static void requestStatusTable() {
+  tablePending = true;   // emit the whole table on the next updateStatusTable call
+}
 
-// ============================================================================
-// 13b) PERIODIC HARDWARE DIAGNOSTICS (Serial Monitor bench-test interface)
-//     Read-only snapshot of every sensor, actuator output, and latched state.
-//     Runs on loopTask only; is_ready()/digitalRead() are non-destructive and
-//     no actuator is ever commanded from here. Interval is configurable via
-//     DIAGNOSTICS_PRINT_INTERVAL_MS in system_config.h.
-// ============================================================================
-static void printDiagnostics(unsigned long now, bool force) {
-  if (!force && (now - lastDiagPrintMs) < DIAGNOSTICS_PRINT_INTERVAL_MS) return;
-  lastDiagPrintMs = now;
-
-  Serial.printf("[DIAG] t=%lu ms\n", now);
-
-  // --- HX711 Feed Bowl load cell (DT P16 / SCK P4) ---
-  {
-    const bool scaleReady = scale.is_ready();
-    Serial.printf("[DIAG] HX711 Bowl(P16/P4): %s | raw=%ld counts",
-                  scaleReady ? "READY" : "NOT_READY", lastScaleRaw);
-    if (lastScaleReadMs == 0UL) {
-      Serial.print(" | NO DATA (no valid sample yet)");
-    } else {
-      // Freshness (sample arrived <= 500 ms ago) is reported separately from
-      // validity: raw == -1 is the all-ones decode — every data bit read HIGH,
-      // the HX711's signature for "no real conversion data" (DT/SCK wiring or
-      // power fault). It is NOT a measurement, so the weight is suppressed.
-      Serial.printf(" | sample %lu ms ago %s",
-                    now - lastScaleReadMs,
-                    scaleOk ? "FRESH" : "STALE - sample too old");
-      if (lastScaleRaw == -1L) {
-        Serial.print(" | INVALID SAMPLE (all-ones raw - check P16 DT / P4 SCK wiring)");
-      } else {
-        Serial.printf(" | %.2f g %s | VALID",
-                      (double)bowlGrams,
-                      SCALE_CALIBRATED ? "(calibrated)" : "(UNCALIBRATED - placeholder factor)");
-      }
+// The entire table is rendered into ONE buffer and written with ONE
+// Serial.write under a single mutex hold, so no event line can ever split it.
+// Worst-case UART block: ~737 payload bytes at 115200 baud ~= 64 ms of drain
+// time; only the bytes beyond the 256-byte TX ring actually stall loopTask
+// (~40 ms), once per STATUS_TABLE_INTERVAL_MS or per 'd' press. That is far
+// below the 15 s/30 s actuator timeouts and 1500 ms float debounce, so the
+// safety loop is unaffected.
+static void updateStatusTable(unsigned long now) {
+  if (!tablePending) {
+    // DEBUG-only heartbeat: one compact line per DIAGNOSTICS_PRINT_INTERVAL_MS.
+    if (logLevel >= LOG_DEBUG &&
+        (now - lastHeartbeatMs) >= DIAGNOSTICS_PRINT_INTERVAL_MS) {
+      lastHeartbeatMs = now;
+      logf(LOG_DEBUG, "SYS", "heartbeat up=%lus feed=%s water=%s wifi=%s",
+           now / 1000UL, feedStateName(feedState), waterStateName(waterState),
+           WiFi.status() == WL_CONNECTED ? "up" : "down");
     }
-    Serial.println();
+    if ((now - lastTableMs) < STATUS_TABLE_INTERVAL_MS) return;
+    lastTableMs = now;
   }
+  tablePending = false;
 
-  // --- HC-SR04 Feed Hopper (TRIG P27 / ECHO P26) ---
-  {
-    const unsigned long hopperAgeMs = now - lastHopperMs;
-    Serial.printf("[DIAG] HC-SR04 Hopper(P27/P26): last cycle %lu ms ago, %u/3 pings valid",
-                  hopperAgeMs, (unsigned)hopperLastCycleValid);
-    if (hopperCm >= 0.0f) {
-      Serial.printf(" | %.1f cm (%.0f%%) %s\n",
-                    hopperCm, hopperPercent,
-                    hopperAgeMs <= (HOPPER_SAMPLE_INTERVAL_MS * 2UL) ? "FRESH" : "STALE");
-    } else {
-      Serial.println(" | NO VALID READING (pings timed out / sensor fault)");
+  static char tableBuf[STATUS_TABLE_LINES * (TABLE_ROW_PAYLOAD + 1) + 1];
+  size_t off = 0;
+  for (uint8_t i = 0; i < STATUS_TABLE_LINES; i++) {
+    char line[96];
+    statusTableLine(i, line, sizeof(line));
+    const size_t l = strlen(line);
+    if (l != TABLE_ROW_PAYLOAD) {
+      // Width invariant broken — skip the row rather than emit a misaligned
+      // table. Should be unreachable; the host test + this assert cover it.
+      logf(LOG_ERROR, "SYS", "status table row %u width %u != %u",
+           (unsigned)i, (unsigned)l, (unsigned)TABLE_ROW_PAYLOAD);
+      continue;
     }
+    memcpy(tableBuf + off, line, l);
+    off += l;
   }
-
-  // --- Reservoir float switch (P25): raw pin level + debounced state + meaning ---
-  Serial.printf("[DIAG] ReservoirFloat(P25): raw=%s debounced=%s -> %s\n",
-                floatReservoir.lastRaw == LOW ? "LOW" : "HIGH",
-                floatReservoir.stableState == LOW ? "LOW" : "HIGH",
-                reservoirIsEmpty() ? "NO WATER / RESERVOIR EMPTY (pump locked out)" : "WATER AVAILABLE");
-
-  // --- Water tray float switch (P19): raw pin level + debounced state + meaning ---
-  Serial.printf("[DIAG] TrayFloat(P19): raw=%s debounced=%s -> %s\n",
-                floatTray.lastRaw == LOW ? "LOW" : "HIGH",
-                floatTray.stableState == LOW ? "LOW" : "HIGH",
-                trayIsLow() ? "LOW WATER (auto-refill armed)" : "WATER AVAILABLE");
-
-  // --- Actuators: commanded GPIO output state only (not mechanical proof) ---
-  Serial.println("[DIAG] ACTUATORS - commanded output state (GPIO latch, not mechanical confirmation):");
-  Serial.printf("[DIAG]   R385 Pump(P13): GPIO %s | water=%s mode=%s%s\n",
-                digitalRead(PIN_PUMP) ? "HIGH/ON" : "LOW/OFF",
-                waterStateName(waterState),
-                waterModeName(waterState),
-                waterState == WATER_TANK_EMPTY_LOCKOUT ? " (lockout)" : "");
-  Serial.printf("[DIAG]   SGM37 Auger(P14): GPIO %s | feed=%s\n",
-                digitalRead(PIN_AUGER) ? "HIGH/ON" : "LOW/OFF",
-                feedStateName(feedState));
-
-  // --- Latched states / faults / emergency stop ---
-  {
-    char faults[96];
-    faults[0] = '\0';
-    if (estopLatched)                                   strncat(faults, "E-STOP ", sizeof(faults) - strlen(faults) - 1);
-    if (waterState == WATER_PUMP_TIMEOUT_FAULT)         strncat(faults, "PUMP_TIMEOUT_FAULT ", sizeof(faults) - strlen(faults) - 1);
-    if (waterState == WATER_TANK_EMPTY_LOCKOUT)         strncat(faults, "RESERVOIR_LOCKOUT ", sizeof(faults) - strlen(faults) - 1);
-    if (feedState  == FEED_TIMEOUT_FAULT)               strncat(faults, "FEED_TIMEOUT_FAULT", sizeof(faults) - strlen(faults) - 1);
-    if (faults[0] == '\0') strncpy(faults, "none", sizeof(faults) - 1);
-    faults[sizeof(faults) - 1] = '\0';
-    Serial.printf("[DIAG] STATE: feed=%s water=%s | active: %s\n",
-                  feedStateName(feedState), waterStateName(waterState), faults);
-  }
+  tableBuf[off] = '\0';
+  logRawLine(tableBuf);
 }
 
 // ============================================================================
@@ -2779,14 +3298,15 @@ static bool tareScale() {
   // NOTE: user-initiated, so a short blocking tare (~0.5 s at 10 SPS) is fine
   // here. Guard on is_ready() so a dead cell can never hang loop() forever.
   if (!scale.wait_ready_timeout(250)) {
-    Serial.println("[SCALE - BowlHX711(P16/P4)] Not ready - tare skipped (check P16 DT / P4 SCK wiring).");
+    logf(LOG_WARN, "SCALE", "tare skipped - HX711 not ready (check DT=P%d SCK=P%d)",
+         PIN_HX711_DT, PIN_HX711_SCK);
     return false;
   }
   scale.tare(SCALE_TARE_SAMPLES);
   bowlGrams        = 0.0f;
   lastScaleReadMs  = millis();
   scaleOk          = true;
-  Serial.println("[SCALE - BowlHX711(P16/P4)] Tared Feed Bowl scale to 0.0 g.");
+  logf(LOG_INFO, "SCALE", ">> tared Feed Bowl scale to 0.0 g");
   return true;
 }
 
@@ -2801,7 +3321,8 @@ static void emergencyStop() {
   feedState  = FEED_TIMEOUT_FAULT;
   waterState = WATER_PUMP_TIMEOUT_FAULT;
   estopLatched = true;   // diagnostics only — 'r' clears it via resetFaults()
-  Serial.println("[ESTOP] SGM37 Feed Auger (P14) and R385 Water Pump (P13) LOCKED OFF. Press 'r' to resume.");
+  logf(LOG_ERROR, "SYS", ">> EMERGENCY STOP - auger P%d + pump P%d LOCKED OFF (press 'r')",
+       PIN_AUGER, PIN_PUMP);
 }
 
 static void resetFaults() {
@@ -2814,19 +3335,19 @@ static void resetFaults() {
     waterState = WATER_IDLE;
   }
   estopLatched = false;
-  Serial.printf("[RESET] Fault lockouts cleared (SGM37 Auger:%s, R385 Pump:%s).\n",
-                hadFeedFault ? "yes" : "no", hadWaterFault ? "yes" : "no");
+  logf(LOG_INFO, "SYS", ">> fault lockouts cleared (auger fault:%s pump fault:%s)",
+       hadFeedFault ? "yes" : "no", hadWaterFault ? "yes" : "no");
 }
 
 // Compact post-command state line for the Serial bench interface: current
 // feed/water states, commanded actuator GPIO levels, and E-stop latch status.
 static void printCmdStateLine() {
-  Serial.printf("[CMD]   state: feed=%s%s water=%s pump=%s auger=%s estop=%s\n",
-                feedStateName(feedState), feedRequested ? "[request-pending]" : "",
-                waterStateName(waterState),
-                digitalRead(PIN_PUMP)  ? "ON" : "OFF",
-                digitalRead(PIN_AUGER) ? "ON" : "OFF",
-                estopLatched ? "LATCHED" : "clear");
+  logf(LOG_DEBUG, "CMD", "state: feed=%s%s water=%s pump=%s auger=%s estop=%s",
+       feedStateName(feedState), feedRequested ? "[req-pending]" : "",
+       waterStateName(waterState),
+       digitalRead(PIN_PUMP)  ? "ON" : "OFF",
+       digitalRead(PIN_AUGER) ? "ON" : "OFF",
+       estopLatched ? "LATCHED" : "clear");
 }
 
 static void handleSerialCommands() {
@@ -2834,16 +3355,16 @@ static void handleSerialCommands() {
     char c = (char)Serial.read();
     if (c == '\r' || c == '\n' || c == ' ') continue;   // swallow terminators
     c = (char)tolower((unsigned char)c);
-    Serial.printf("[CMD] received '%c'\n", c);
+    logf(LOG_DEBUG, "CMD", "received '%c'", c);
 
     switch (c) {
       case 'f': { // manual dispense — same guard path as cloud/local commands
         char reason[64];
         if (requestFeed(reason, sizeof(reason))) {
           noteFeedTrigger("serial");
-          Serial.printf("[CMD] 'f' -> ACCEPTED (%s)\n", reason);
+          logf(LOG_INFO, "CMD", ">> serial 'f' feed accepted");
         } else {
-          Serial.printf("[CMD] 'f' -> REJECTED: %s\n", reason);
+          logf(LOG_WARN, "CMD", ">> serial 'f' feed rejected: %s", reason);
         }
         printCmdStateLine();
         break;
@@ -2852,9 +3373,9 @@ static void handleSerialCommands() {
       case 'w': { // manual water refill — same guard path as cloud/local commands
         char reason[64];
         if (requestWaterRefill(reason, sizeof(reason))) {
-          Serial.printf("[CMD] 'w' -> ACCEPTED (%s)\n", reason);
+          logf(LOG_INFO, "CMD", ">> serial 'w' refill accepted");
         } else {
-          Serial.printf("[CMD] 'w' -> REJECTED: %s\n", reason);
+          logf(LOG_WARN, "CMD", ">> serial 'w' refill rejected: %s", reason);
         }
         printCmdStateLine();
         break;
@@ -2862,46 +3383,48 @@ static void handleSerialCommands() {
 
       case 't': { // re-tare scale
         const bool ok = tareScale();
-        Serial.printf("[CMD] 't' -> %s\n", ok ? "ACCEPTED" : "REJECTED (scale not ready)");
+        logf(ok ? LOG_INFO : LOG_WARN, "CMD", ">> serial 't' tare %s",
+             ok ? "done" : "rejected (scale not ready)");
         printCmdStateLine();
         break;
       }
 
       case 'r': { // clear water/feed fault lockouts
         resetFaults();
-        Serial.println("[CMD] 'r' -> EXECUTED (fault lockouts cleared)");
         printCmdStateLine();
         break;
       }
 
       case 's': { // emergency stop
         emergencyStop();
-        Serial.println("[CMD] 's' -> EXECUTED (EMERGENCY STOP - actuators locked OFF)");
         printCmdStateLine();
         break;
       }
 
-      case 'd': { // on-demand diagnostic summary — read-only, no state changes
-        Serial.println("[CMD] 'd' -> printing diagnostic summary");
-        printDiagnostics(millis(), true);   // bypass the periodic interval
+      case 'd': { // on-demand status table — read-only, no state changes
+        logf(LOG_INFO, "CMD", ">> serial 'd' status table");
+        requestStatusTable();
         break;
       }
 
       case 'p': { // open the 30 s offline LAN pairing window
-        pairingActive = true;
-        pairingExpiresMs = millis() + PAIRING_WINDOW_MS;
-        Serial.println("[AUTH] Offline LAN pairing window open for 30 s");
+        openPairingWindow("serial");
+        break;
+      }
+
+      case 'v': { // cycle log verbosity ERROR -> WARN -> INFO -> DEBUG
+        cycleLogVerbosity();
         break;
       }
 
       case '?':
       case 'h':
-        Serial.println("[CMD] '?' -> help:");
-        Serial.println("[HELP] f=feed via SGM37 Auger(P14)  w=manual water refill via R385 Pump(P13)  t=tare Feed Bowl HX711(P16/P4)  r=reset fault lockouts  s=EMERGENCY STOP both actuators  d=print diagnostics now  p=open 30s LAN pairing window  ?=help");
+        logf(LOG_INFO, "CMD", "help: f=feed w=water t=tare r=reset s=E-STOP d=status p=pair v=verbose");
+        logf(LOG_INFO, "CMD", "      ?=help  (levels: ERROR WARN INFO DEBUG; default INFO)");
         break;
 
       default:
-        Serial.printf("[SERIAL] Unknown command '%c' -> REJECTED (try '?')\n", c);
+        logf(LOG_WARN, "CMD", "unknown command '%c' (try '?')", c);
         break;
     }
   }
@@ -2910,7 +3433,31 @@ static void handleSerialCommands() {
 // ============================================================================
 // 15) setup() / loop()
 // ============================================================================
+
+// Masked identifiers for the optional BARE_BOARD_CLOUD_TEST banner. Secrets
+// (SUPABASE_ANON_KEY, WIFI_PASSWORD, LOCAL_API_TOKEN, pairing tokens) and the
+// full SUPABASE_URL are never printed; DEVICE_ID shows only its first 4 chars.
+static void maskDeviceId(char* out, size_t n) {
+  snprintf(out, n, "%.4s...", DEVICE_ID);
+}
+
+// Supabase project ref = host label of SUPABASE_URL, shown first4...last3.
+static void maskSupabaseRef(char* out, size_t n) {
+  const char* p = strstr(SUPABASE_URL, "://");
+  p = (p != nullptr) ? p + 3 : SUPABASE_URL;
+  char host[64];
+  size_t i = 0;
+  while (*p != '\0' && *p != '.' && *p != '/' && i < sizeof(host) - 1) {
+    host[i++] = *p++;
+  }
+  host[i] = '\0';
+  const size_t l = strlen(host);
+  if (l > 8) snprintf(out, n, "%.4s...%s", host, host + l - 3);
+  else       snprintf(out, n, "%s", host);
+}
+
 void setup() {
+  logMutex = xSemaphoreCreateMutex();   // before any task that can log
   memset(localCmdCache, 0, sizeof(localCmdCache));
   localCmdCacheNext = 0;
   WiFi.onEvent(wifiDisconnectEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
@@ -2927,6 +3474,7 @@ void setup() {
   digitalWrite(PIN_LED, LOW);
   pinMode(PIN_FLOAT_RESERVOIR, INPUT_PULLUP);
   pinMode(PIN_FLOAT_TRAY, INPUT_PULLUP);
+  pinMode(PIN_PAIR_BUTTON, INPUT_PULLUP);
 
   // --- Ultrasonic ---
   pinMode(PIN_TRIG, OUTPUT);
@@ -2936,15 +3484,15 @@ void setup() {
   Serial.begin(115200);
   delay(300);   // let the USB-serial bridge settle (setup() may block; loop() may not)
 
-  Serial.println();
-  Serial.println("==============================================");
-  Serial.println(" Automated Poultry Feed & Water System");
-  Serial.println(" HiLetgo ESP-32S V1.1 | Step 1: local/standalone");
-  Serial.println("==============================================");
-  Serial.println("subsystems: Main Water Reservoir float (P25, safety interlock) | Water Tray float (P19, auto-refill trigger) | Feed Hopper (HCSR04 P27/P26) | Feed Bowl (BowlHX711 P16/P4)");
-  Serial.println("actuators:  R385 Water Pump P13 (AUTO tray refill + manual, P25/P19 guarded, 30 s cutoff) | SGM37 Feed Auger P14 | FLOAT_ACTIVE_STATE=LOW (HIGH=water available)");
-  Serial.println("Commands: f=feed  w=water refill  t=tare  r=reset faults  s=EMERGENCY STOP  d=diagnostics  ?=help");
-  Serial.printf("[DIAG] Sensor/actuator diagnostics every %lu ms + on-demand 'd'\n", DIAGNOSTICS_PRINT_INTERVAL_MS);
+  // --- Compact boot summary (all through the leveled logger) ---
+  logf(LOG_INFO, "SYS", "CoopControl %s | HiLetgo ESP-32S V1.1", FIRMWARE_VERSION);
+  logf(LOG_INFO, "SYS", "Pins pump=P%d auger=P%d hopper=P%d/P%d floats=P%d/P%d hx711=P%d/P%d btn=P%d",
+       PIN_PUMP, PIN_AUGER, PIN_TRIG, PIN_ECHO,
+       PIN_FLOAT_RESERVOIR, PIN_FLOAT_TRAY, PIN_HX711_DT, PIN_HX711_SCK,
+       PIN_PAIR_BUTTON);
+  logf(LOG_INFO, "SYS", "Safety: P%d empty->pump lockout | P%d low->auto refill | pump<=30s auger<=15s | estop 's'",
+       PIN_FLOAT_RESERVOIR, PIN_FLOAT_TRAY);
+  logf(LOG_INFO, "SYS", "Commands: f=feed w=water t=tare r=reset s=E-STOP d=status p=pair v=verbose ?=help");
 
   // --- 3 boot blinks = visual confirmation of standalone (non-USB) boot ---
   for (uint8_t i = 0; i < 3; i++) {
@@ -2968,17 +3516,19 @@ void setup() {
     scale.tare(SCALE_TARE_SAMPLES);
     lastScaleReadMs = millis();
     scaleOk         = true;
-    Serial.println("[OK] Feed Bowl Load Cell HX711 (P16/P4) tared and ready.");
+    logf(LOG_INFO, "SCALE", ">> HX711 ready, tared (DT=P%d SCK=P%d)",
+         PIN_HX711_DT, PIN_HX711_SCK);
   } else {
-    Serial.println("[WARN] Feed Bowl Load Cell HX711 (P16/P4) not ready at boot - check wiring. SGM37 Feed Auger (P14) will rely on 15 s safety timeout only.");
+    scaleReadyGuard.badReported = true;   // boot already warned; suppress the ~3 s repeat
+    logf(LOG_WARN, "SCALE", "HX711 not ready at boot - check DT=P%d SCK=P%d wiring; auger relies on 15 s timeout",
+         PIN_HX711_DT, PIN_HX711_SCK);
   }
 
   // --- Seed the float debouncers with the current (assumed stable) pin levels ---
   floatReservoir = makeDebouncedInput(PIN_FLOAT_RESERVOIR, FLOAT_DEBOUNCE_MS);
   floatTray      = makeDebouncedInput(PIN_FLOAT_TRAY,      FLOAT_DEBOUNCE_MS);
 
-  lastHopperMs      = millis();   // first hopper measurement ~2 s after boot
-  lastStatusPrintMs = 0;          // print first status line immediately
+  lastHopperMs = millis();   // first hopper measurement ~2 s after boot
 
   // --- Step 3: Wi-Fi (10 s hard timeout — standalone still works offline) ---
   WiFi.persistent(false);
@@ -3008,6 +3558,10 @@ void setup() {
     wifiConnected = true;
     wifiWasConnected = true;
     startMdnsAdvertising();
+    logf(LOG_INFO, "WIFI", ">> Connected %s %s %d dBm",
+         WIFI_SSID, WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  } else {
+    logf(LOG_WARN, "WIFI", ">> not connected after 10 s - continuing offline, will retry");
   }
 
   // --- NTP time sync: UTC+8 (Philippine Time) so the onboard schedule engine
@@ -3024,7 +3578,7 @@ void setup() {
   telemetryQueue = xQueueCreate(1, sizeof(SystemTelemetry));   // overwrite-style
 
   if (!commandQueue || !estopQueue || !resultQueue || !ackQueue || !telemetryQueue) {
-    Serial.println("[FATAL] Failed to create FreeRTOS queues - command/cloud features disabled");
+    logf(LOG_ERROR, "SYS", "FATAL: failed to create FreeRTOS queues - command/cloud features disabled");
   } else {
     loadCommandJournal();
 
@@ -3034,7 +3588,7 @@ void setup() {
         supabaseTask, "supabase", CLOUD_TASK_STACK_BYTES, nullptr,
         CLOUD_TASK_PRIORITY, &supabaseTaskHandle, CLOUD_TASK_CORE);
     if (taskRc != pdPASS) {
-      Serial.println("[NET] Failed to create cloud sync task - cloud features disabled");
+      logf(LOG_WARN, "NET", "failed to create cloud sync task - cloud features disabled");
     }
   }
 
@@ -3051,24 +3605,26 @@ void setup() {
   const char* headerKeys[] = {"X-Device-Token"};
   httpServer.collectHeaders(headerKeys, 1);
   httpServer.begin();
-  Serial.printf("[HTTP] Local server listening on port %u\n", HTTP_SERVER_PORT);
+  logf(LOG_INFO, "HTTP", ">> local server listening on :%u", (unsigned)HTTP_SERVER_PORT);
 
   // ============================================================================
-  // BARE BOARD CLOUD TEST: Print connection banner & initial test transaction
+  // BARE BOARD CLOUD TEST (BARE_BOARD_CLOUD_TEST == 1 only): extra boot-time
+  // diagnostic banner + one test PATCH/GET pair. This flag gates ONLY this
+  // block — it does not affect logging verbosity or the status table.
+  // Never prints secrets, tokens, or the full SUPABASE_URL.
   // ============================================================================
   if (BARE_BOARD_CLOUD_TEST == 1) {
-    Serial.println();
-    Serial.println("[TEST] BARE BOARD CLOUD TEST MODE");
-    Serial.printf("[TEST] Wi-Fi SSID: %s\n", WIFI_SSID);
-    Serial.printf("[TEST] Wi-Fi status: %s", WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
+    char maskedId[16], maskedRef[24];
+    maskDeviceId(maskedId, sizeof(maskedId));
+    maskSupabaseRef(maskedRef, sizeof(maskedRef));
+    logf(LOG_INFO, "SYS", ">> BARE BOARD CLOUD TEST MODE");
+    logf(LOG_INFO, "WIFI", "test wifi: %s", WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf(", IP: %s, RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    } else {
-      Serial.println();
+      logf(LOG_INFO, "WIFI", "test ip: %s rssi: %d dBm",
+           WiFi.localIP().toString().c_str(), WiFi.RSSI());
     }
-    Serial.printf("[TEST] SUPABASE_URL: %s\n", SUPABASE_URL);
-    Serial.printf("[TEST] DEVICE_ID:   %s\n", DEVICE_ID);
-    Serial.printf("[TEST] REST_HOST:   %s\n", SUPABASE_REST_HOST ? SUPABASE_REST_HOST : "(null)");
+    logf(LOG_INFO, "CLOUD", "test SUPABASE project: %s (url masked)", maskedRef);
+    logf(LOG_INFO, "CLOUD", "test DEVICE_ID: %s", maskedId);
 
     // Initial test PATCH device_state
     if (WiFi.status() == WL_CONNECTED) {
@@ -3083,10 +3639,11 @@ void setup() {
       http.addHeader("apikey", SUPABASE_ANON_KEY);
       http.addHeader("Content-Type", "application/json");
       int patchCode = http.PATCH("{\"scale_ok\":true}");
-      bool patchOk = patchCode > 0 && (patchCode == 200 || patchCode == 204);
-      Serial.printf("[TEST] PATCH device_state -> HTTP %d %s\n", patchCode, patchOk ? "OK" : "FAIL");
+      logf(LOG_INFO, "CLOUD", "test PATCH device_state -> HTTP %d %s",
+           patchCode, (patchCode == 200 || patchCode == 204) ? "OK" : "FAIL");
       if (patchCode <= 0) {
-        Serial.printf("[TEST] PATCH device_state failed: %s\n", http.errorToString(patchCode).c_str());
+        logf(LOG_DEBUG, "CLOUD", "test PATCH error: %s",
+             http.errorToString(patchCode).c_str());
       }
       http.end();
 
@@ -3102,45 +3659,61 @@ void setup() {
       http2.addHeader("apikey", SUPABASE_ANON_KEY);
       http2.addHeader("Content-Type", "application/json");
       int getCode = http2.GET();
-      bool getOk = getCode == 200;
-      Serial.printf("[TEST] GET commands -> HTTP %d %s\n", getCode, getOk ? "OK" : "FAIL");
+      logf(LOG_INFO, "CLOUD", "test GET commands -> HTTP %d %s",
+           getCode, getCode == 200 ? "OK" : "FAIL");
       if (getCode <= 0) {
-        Serial.printf("[TEST] GET commands failed: %s\n", http2.errorToString(getCode).c_str());
+        logf(LOG_DEBUG, "CLOUD", "test GET error: %s",
+             http2.errorToString(getCode).c_str());
       }
       http2.end();
     } else {
-      Serial.println("[TEST] SKIPPED: Wi-Fi not connected");
+      logf(LOG_INFO, "CLOUD", "test transactions SKIPPED: Wi-Fi not connected");
     }
-    Serial.println("[TEST] Banner complete — normal loop execution continues above.");
-    Serial.println();
   }
+
+  // First status table on the next loop passes + boot-complete marker.
+  requestStatusTable();
+  logf(LOG_INFO, "SYS", "Ready. Type ? for help.");
 }
 
 void loop() {
   const unsigned long now = millis();
 
-  // --- Offline LAN pairing window expiry (30 s, wraparound-safe) ---
+  // --- Physical pairing button poll + pairing window expiry (30 s, wraparound-safe) ---
+  updatePairingButton(now);
   if (pairingActive && (long)(now - pairingExpiresMs) >= 0) {
     pairingActive = false;
-    Serial.println("[AUTH] Pairing window expired");
+    logf(LOG_INFO, "AUTH", ">> pairing window expired");
   }
 
   // --- Step 3: Wi-Fi (non-blocking, never blocks sensors/actuators) ---
-  // Track connection state to avoid WiFi.begin() spam and enable quiet mode
+  // Track connection state to avoid WiFi.begin() spam. Connect/disconnect are
+  // events (>>); reconnect attempts are deduplicated with 60 s reminders.
   if (WiFi.status() == WL_CONNECTED && !wifiWasConnected) {
     wifiWasConnected = true;
     wifiConnected = true;
+    dedupClear(wifiRetryDedup);
     configTime(8 * 3600, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
-    Serial.printf("[NET] WiFi connected! IP: %s | RSSI: %d dBm\n",
-                  WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    logf(LOG_INFO, "WIFI", ">> Connected %s %s %d dBm",
+         WIFI_SSID, WiFi.localIP().toString().c_str(), WiFi.RSSI());
   }
   if (WiFi.status() != WL_CONNECTED) {
-    wifiWasConnected = false;
+    if (wifiWasConnected) {
+      wifiWasConnected = false;
+      logf(LOG_WARN, "WIFI", ">> Wi-Fi down - will reconnect");
+    }
     wifiConnected = false;
     if (now - lastWifiAttemptMs >= 20000UL) {
       lastWifiAttemptMs = now;
-      Serial.println("[NET] Connecting to Wi-Fi ...");
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      const int d = dedupObserve(wifiRetryDedup, "reconnect", now);
+      if (d == 1) {
+        logf(LOG_INFO, "WIFI", "reconnecting to %s ...", WIFI_SSID);
+      } else if (d == 2) {
+        char stats[32];
+        dedupStats(wifiRetryDedup, now, stats, sizeof(stats));
+        logf(LOG_WARN, "WIFI", "still failing: Wi-Fi reconnect %s", stats);
+      }
     }
   }
 
@@ -3156,7 +3729,8 @@ void loop() {
       }
       lastDiscoveryBeaconMs = now;
       broadcastDiscoveryAnnounce();
-      Serial.printf("[NET] Got IP: %s\n", WiFi.localIP().toString().c_str());
+      logf(LOG_DEBUG, "NET", "got IP %s - mDNS/UDP restarted",
+           WiFi.localIP().toString().c_str());
     }
   }
   handleUdpDiscovery(now);
@@ -3168,8 +3742,9 @@ void loop() {
   updateFeedScheduler(now);       // NTP-synced onboard feeding schedules (1 Hz, non-blocking)
   updateHopperMonitor(now);       // filtered HC-SR04 hopper level
   updateStatusLed(now);           // fault blink / busy solid
-  printStatusLine(now);           // 1 Hz single-line summary
-  printDiagnostics(now, false);   // periodic sensor/actuator diagnostic block
+  updateSensorHealth(now);        // HX711 ready/no-data persistence checks (1 Hz)
+  checkNtpSyncEvent();            // one-time ">> NTP synced" event
+  updateStatusTable(now);         // compact ASCII table, one line per loop pass
 
   // --- Phase 1: replaceable telemetry snapshot for the cloud task (100 ms) ---
   if (telemetryQueue && (now - lastTelemetrySnapshotMs) >= TELEMETRY_SNAPSHOT_INTERVAL_MS) {
