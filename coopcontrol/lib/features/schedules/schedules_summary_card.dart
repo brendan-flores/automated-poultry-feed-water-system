@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app/theme/app_theme.dart';
 import '../../data/models/feed_schedule.dart';
 import '../home/dashboard_controller.dart';
+import '../home/dashboard_widgets.dart';
 
 /// Home-screen summary of the onboard feeding schedules: active count,
 /// next upcoming feed (with its label), and the ESP32 sync badge.
@@ -57,115 +58,69 @@ class SchedulesSummaryCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final schedState = state;
     final next = nextFeed(schedState);
+    final nextLabel = next?.$2.label.trim() ?? '';
 
-    final (badgeLabel, badgeColor) = switch (schedState.syncStatus) {
-      FeedScheduleSyncStatus.synced => ('Synced to ESP32', AppTheme.primary),
+    final (badgeLabel, badgeColor, badgeIcon) = switch (schedState.syncStatus) {
+      FeedScheduleSyncStatus.synced => (
+        'Synced to ESP32',
+        AppTheme.primary,
+        Icons.cloud_done,
+      ),
       FeedScheduleSyncStatus.pendingLanSync => (
         'Pending LAN Sync',
         AppTheme.secondary,
+        Icons.cloud_off,
       ),
-      FeedScheduleSyncStatus.syncing => ('Syncing…', AppTheme.primary),
-      FeedScheduleSyncStatus.error => ('Sync Error', AppTheme.error),
+      FeedScheduleSyncStatus.syncing => (
+        'Syncing…',
+        AppTheme.primary,
+        Icons.sync,
+      ),
+      FeedScheduleSyncStatus.error => (
+        'Sync Error',
+        AppTheme.error,
+        Icons.error_outline,
+      ),
     };
 
-    final nextText = next == null
-        ? '—'
-        : '${formatFeedTime(next.$1)}'
-              '${next.$2.label.isNotEmpty ? ' • ${next.$2.label}' : ''}';
-
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.all(AppTheme.spaceLg),
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceContainerLowest,
-          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.schedule,
-                      color: AppTheme.primary,
-                      size: 18,
-                    ),
-                    const SizedBox(width: 8),
-                    const Text(
-                      'Feeding Schedules',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.onSurface,
-                      ),
-                    ),
-                  ],
-                ),
-                _statusChip(badgeLabel, badgeColor),
-              ],
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        onTap: onTap,
+        child: DashboardSensorCard(
+          icon: Icons.schedule,
+          title: 'Feeding Schedules',
+          subtitle: 'ESP32 onboard scheduler',
+          statusChip: DashboardStatusChip(
+            label: badgeLabel,
+            color: badgeColor,
+            icon: badgeIcon,
+          ),
+          metrics: [
+            DashboardMetric(
+              label: 'Schedules',
+              value: countLabel(schedState),
+              emphasized: true,
             ),
-            const SizedBox(height: AppTheme.spaceSm),
-            _metricRow('Schedules', countLabel(schedState)),
-            _metricRow('Next feed', nextText),
-            const Padding(
-              padding: EdgeInsets.only(top: 4),
-              child: Text(
-                'Runs on the ESP32 clock — works without the app',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: AppTheme.onSurfaceVariant,
-                ),
+            DashboardMetric(
+              label: 'Next feed',
+              value: next == null ? '—' : formatFeedTime(next.$1),
+            ),
+            if (next != null)
+              DashboardMetric(
+                label: 'Next portion',
+                value: next.$2.portionLabel,
               ),
+            if (nextLabel.isNotEmpty)
+              DashboardMetric(label: 'Feed label', value: nextLabel),
+          ],
+          footer: const [
+            Text(
+              'Runs on the ESP32 clock — works without the app',
+              style: TextStyle(fontSize: 11, color: AppTheme.onSurfaceVariant),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _metricRow(String label, String value, {Color? valueColor}) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(
-            label,
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppTheme.onSurfaceVariant,
-            ),
-          ),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: valueColor ?? AppTheme.onSurface,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _statusChip(String label, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 10,
-          fontWeight: FontWeight.w600,
-          color: color,
         ),
       ),
     );
