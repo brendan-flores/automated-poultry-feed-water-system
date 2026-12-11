@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:coopcontrol/core/networking/device_discovery_service.dart';
 import 'package:coopcontrol/core/networking/esp32_client.dart';
 import 'package:coopcontrol/core/networking/esp32_settings.dart';
+import 'package:coopcontrol/core/supabase/supabase_client.dart';
 import 'package:coopcontrol/data/repositories/esp32_telemetry_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -40,6 +44,30 @@ void main() {
         ),
         isNull,
       );
+    });
+
+    test('parses pairing_open flag from announce payloads', () {
+      final open = DeviceDiscoveryService.parseAnnouncePacket(
+        '{"type":"coopcontrol_announce","device_id":"dev-1",'
+        '"ip":"192.168.1.10","port":80,"firmware":"fw",'
+        '"pairing_open":true}',
+      );
+      expect(open, isNotNull);
+      expect(open!.pairingOpen, isTrue);
+
+      final closed = DeviceDiscoveryService.parseAnnouncePacket(
+        '{"type":"coopcontrol_announce","device_id":"dev-1",'
+        '"ip":"192.168.1.10","port":80,"firmware":"fw",'
+        '"pairing_open":false}',
+      );
+      expect(closed!.pairingOpen, isFalse);
+
+      // Older firmware without the field parses as closed.
+      final legacy = DeviceDiscoveryService.parseAnnouncePacket(
+        '{"type":"coopcontrol_announce","device_id":"dev-1",'
+        '"ip":"192.168.1.10","port":80,"firmware":"fw"}',
+      );
+      expect(legacy!.pairingOpen, isFalse);
     });
 
     test('device_id filtering via matchesDeviceId', () {
@@ -155,6 +183,114 @@ void main() {
       );
       expect(await service.discover(), isNull);
     });
+
+    test('discover() returns null when expectedDeviceId is empty', () async {
+      // Unpaired accounts must never auto-connect to an arbitrary controller.
+      var probeCalls = 0;
+      for (final expected in [null, '']) {
+        final service = DeviceDiscoveryService(
+          expectedDeviceId: expected,
+          scanTimeout: const Duration(milliseconds: 200),
+          udpStreamFactory: () => Stream.fromIterable(const [
+            DiscoveredDevice(ip: '192.168.1.10', deviceId: 'dev-1'),
+          ]),
+          healthProbe: (ip, port) async {
+            probeCalls++;
+            return Esp32Health(
+              deviceId: 'dev-1',
+              firmware: 'fw',
+              uptimeS: 1,
+              wifiConnected: true,
+              rssi: -50,
+            );
+          },
+        );
+        expect(await service.discover(), isNull);
+      }
+      expect(probeCalls, 0);
+    });
+
+    test('VerifiedEndpoint carries pairing_open from /health', () async {
+      final service = DeviceDiscoveryService(
+        expectedDeviceId: 'dev-1',
+        scanTimeout: const Duration(milliseconds: 300),
+        udpStreamFactory: () => Stream.fromIterable(const [
+          DiscoveredDevice(ip: '192.168.1.10', deviceId: 'dev-1'),
+        ]),
+        healthProbe: (ip, port) async => Esp32Health(
+          deviceId: 'dev-1',
+          firmware: 'fw',
+          uptimeS: 1,
+          wifiConnected: true,
+          rssi: -50,
+          pairingOpen: true,
+        ),
+      );
+      final found = await service.discover();
+      expect(found, isNotNull);
+      expect(found!.pairingOpen, isTrue);
+    });
+  });
+
+  group('discoverPairableDevices', () {
+    Esp32Health pairHealth(String deviceId, {required bool pairingOpen}) =>
+        Esp32Health(
+          deviceId: deviceId,
+          firmware: 'fw',
+          uptimeS: 1,
+          wifiConnected: true,
+          rssi: -50,
+          pairingOpen: pairingOpen,
+        );
+
+    test('returns only endpoints with pairing_open == true', () async {
+      final service = DeviceDiscoveryService(
+        scanTimeout: const Duration(milliseconds: 200),
+        udpStreamFactory: () => Stream.fromIterable(const [
+          DiscoveredDevice(ip: '192.168.1.10', deviceId: 'dev-a'),
+          DiscoveredDevice(ip: '192.168.1.11', deviceId: 'dev-b'),
+          DiscoveredDevice(ip: '192.168.1.12', deviceId: 'dev-c'),
+        ]),
+        healthProbe: (ip, port) async {
+          switch (ip) {
+            case '192.168.1.10':
+              return pairHealth('dev-a', pairingOpen: true);
+            case '192.168.1.11':
+              return pairHealth('dev-b', pairingOpen: false);
+            case '192.168.1.12':
+              return pairHealth('dev-c', pairingOpen: true);
+          }
+          return null;
+        },
+      );
+      final found = await service.discoverPairableDevices();
+      expect(found, hasLength(2));
+      expect(found.map((e) => e.deviceId), containsAll(['dev-a', 'dev-c']));
+      expect(found.every((e) => e.pairingOpen), isTrue);
+    });
+
+    test('excludes pairing-open health with empty device_id', () async {
+      final service = DeviceDiscoveryService(
+        scanTimeout: const Duration(milliseconds: 200),
+        udpStreamFactory: () => Stream.fromIterable(const [
+          DiscoveredDevice(ip: '192.168.1.10'),
+        ]),
+        healthProbe: (ip, port) async =>
+            pairHealth('', pairingOpen: true),
+      );
+      expect(await service.discoverPairableDevices(), isEmpty);
+    });
+
+    test('unreachable candidates are skipped', () async {
+      final service = DeviceDiscoveryService(
+        scanTimeout: const Duration(milliseconds: 200),
+        udpStreamFactory: () => Stream.fromIterable(const [
+          DiscoveredDevice(ip: '192.168.1.99', deviceId: 'dev-x'),
+        ]),
+        healthProbe: (ip, port) async => null,
+      );
+      expect(await service.discoverPairableDevices(), isEmpty);
+    });
   });
 
   group('Esp32Settings auto-discovery persistence', () {
@@ -229,6 +365,128 @@ void main() {
       await repo.fetchOnce();
       expect(repo.consecutiveFailures, 2);
       expect(unavailableError, isNotNull);
+    });
+  });
+
+  group('Esp32Client.pairDevice', () {
+    const token = '0123456789abcdef0123456789abcdef';
+
+    test('parses successful pair response', () async {
+      final client = Esp32Client(host: '192.168.1.50');
+      await http.runWithClient(() async {
+        final result = await client.pairDevice();
+        expect(result.paired, isTrue);
+        expect(result.deviceId, 'dev-1');
+        expect(result.token, token);
+      }, () => MockClient((request) async {
+        expect(request.method, 'POST');
+        expect(request.url.path, '/v1/pair');
+        expect(jsonDecode(request.body), isEmpty);
+        return http.Response(
+          jsonEncode({
+            'api_version': 'v1',
+            'paired': true,
+            'device_id': 'dev-1',
+            'token': token,
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }));
+    });
+
+    test('maps 403 pairing_closed to a descriptive error', () async {
+      final client = Esp32Client(host: '192.168.1.50');
+      await http.runWithClient(() async {
+        expect(
+          () => client.pairDevice(),
+          throwsA(
+            isA<Esp32ClientException>()
+                .having((e) => e.statusCode, 'statusCode', 403)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  contains('Pairing window closed'),
+                ),
+          ),
+        );
+      }, () => MockClient(
+        (request) async => http.Response(
+          jsonEncode({'error': 'pairing_closed'}),
+          403,
+          headers: {'content-type': 'application/json'},
+        ),
+      ));
+    });
+
+    test('rejects malformed pair responses', () async {
+      final client = Esp32Client(host: '192.168.1.50');
+      await http.runWithClient(() async {
+        expect(
+          () => client.pairDevice(),
+          throwsA(isA<Esp32Exception>()),
+        );
+      }, () => MockClient(
+        (request) async => http.Response(
+          jsonEncode({'paired': true, 'device_id': 'dev-1', 'token': 'short'}),
+          200,
+          headers: {'content-type': 'application/json'},
+        ),
+      ));
+    });
+  });
+
+  group('Esp32Settings pairing persistence', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      SupabaseClient.setDeviceId(null);
+    });
+
+    test('savePairedDevice persists identity, endpoint, token, fallback', () async {
+      var settings = await Esp32Settings.load();
+      settings = await settings.savePairedDevice(
+        deviceId: 'dev-1',
+        deviceName: 'Coop One',
+        token: '0123456789abcdef0123456789abcdef',
+        host: '192.168.1.50',
+        port: 80,
+      );
+
+      expect(settings.pairedDeviceId, 'dev-1');
+      expect(settings.pairedDeviceName, 'Coop One');
+      expect(settings.isPaired, isTrue);
+      expect(SupabaseClient.deviceId, 'dev-1');
+
+      final reloaded = await Esp32Settings.load();
+      expect(reloaded.pairedDeviceId, 'dev-1');
+      expect(reloaded.pairedDeviceName, 'Coop One');
+      expect(reloaded.host, '192.168.1.50');
+      expect(reloaded.token, '0123456789abcdef0123456789abcdef');
+      expect(reloaded.cloudFallbackHost, '192.168.1.50');
+      expect(reloaded.cloudFallbackPort, 80);
+      expect(reloaded.autoDiscovery, isTrue);
+    });
+
+    test('clearPairing wipes identity, endpoint, token, fallback', () async {
+      var settings = await Esp32Settings.load();
+      settings = await settings.savePairedDevice(
+        deviceId: 'dev-1',
+        token: '0123456789abcdef0123456789abcdef',
+        host: '192.168.1.50',
+      );
+      settings = await settings.clearPairing();
+
+      expect(settings.pairedDeviceId, '');
+      expect(settings.pairedDeviceName, '');
+      expect(settings.isPaired, isFalse);
+      expect(settings.host, '');
+      expect(settings.token, '');
+      expect(settings.cloudFallbackHost, isNull);
+      expect(SupabaseClient.deviceId, isNull);
+
+      final reloaded = await Esp32Settings.load();
+      expect(reloaded.pairedDeviceId, '');
+      expect(reloaded.cloudFallbackHost, isNull);
     });
   });
 }

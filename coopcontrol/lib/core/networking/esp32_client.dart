@@ -39,12 +39,31 @@ class Esp32Health {
   final bool wifiConnected;
   final int rssi;
 
+  /// True while the ESP32's 30 s physical-pairing window is open
+  /// (reported by firmware as `pairing_open`).
+  final bool pairingOpen;
+
   const Esp32Health({
     required this.deviceId,
     required this.firmware,
     required this.uptimeS,
     required this.wifiConnected,
     required this.rssi,
+    this.pairingOpen = false,
+  });
+}
+
+/// Response from POST /v1/pair: the freshly rotated local API token plus the
+/// controller's devices.id used for account binding.
+class Esp32PairResponse {
+  final bool paired;
+  final String deviceId;
+  final String token;
+
+  const Esp32PairResponse({
+    required this.paired,
+    required this.deviceId,
+    required this.token,
   });
 }
 
@@ -115,6 +134,69 @@ class Esp32Client {
       uptimeS: (json['uptime_s'] as num?)?.toInt() ?? 0,
       wifiConnected: json['wifi'] == 'connected',
       rssi: (json['rssi'] as num?)?.toInt() ?? 0,
+      pairingOpen: json['pairing_open'] == true,
+    );
+  }
+
+  /// POST /v1/pair — request the ESP32's 30 s pairing window token. Only
+  /// succeeds while the window is open (physical button or Serial 'p').
+  /// Every call rotates the device token server-side.
+  Future<Esp32PairResponse> pairDevice() async {
+    http.Response res;
+    try {
+      res = await http
+          .post(
+            _uri('/v1/pair'),
+            headers: {'Content-Type': 'application/json'},
+            body: '{}',
+          )
+          .timeout(const Duration(seconds: 4));
+    } on TimeoutException {
+      throw const Esp32Exception('pair request timed out');
+    } on SocketException catch (e) {
+      throw Esp32Exception('pair request failed: $e');
+    } on http.ClientException catch (e) {
+      throw Esp32Exception('pair request failed: $e');
+    }
+
+    if (res.statusCode == 403) {
+      throw const Esp32ClientException(
+        statusCode: 403,
+        serverError: 'pairing_closed',
+        message:
+            'Pairing window closed — press the Pair button on the ESP32 '
+            'and try again within 30 seconds',
+      );
+    }
+    if (res.statusCode != 200) {
+      Map<String, dynamic>? json;
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic>) json = decoded;
+      } catch (_) {}
+      final serverError = json?['error'] as String?;
+      throw Esp32ClientException(
+        statusCode: res.statusCode,
+        serverError: serverError,
+        message: 'ESP32 pair HTTP ${res.statusCode}'
+            '${serverError != null ? ': $serverError' : ''}',
+      );
+    }
+
+    final json = _decode(res.body);
+    final paired = json['paired'] == true;
+    final deviceId = json['device_id'] as String? ?? '';
+    final token = json['token'] as String? ?? '';
+    if (!paired || deviceId.isEmpty) {
+      throw const Esp32Exception('ESP32 returned an invalid pair response');
+    }
+    if (!RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(token)) {
+      throw const Esp32Exception('ESP32 returned an invalid pair token');
+    }
+    return Esp32PairResponse(
+      paired: paired,
+      deviceId: deviceId,
+      token: token,
     );
   }
 
@@ -352,14 +434,14 @@ class Esp32Client {
 
   void _verifyDevice(String? deviceId) {
     final expected = expectedDeviceId;
-    if (expected != null &&
-        expected.isNotEmpty &&
-        deviceId != null &&
-        deviceId.isNotEmpty &&
-        deviceId != expected) {
-      throw Esp32Exception(
-        'unexpected device_id "$deviceId" (expected "$expected")',
-      );
+    if (expected != null && expected.isNotEmpty) {
+      if (deviceId == null ||
+          deviceId.isEmpty ||
+          deviceId != expected) {
+        throw Esp32Exception(
+          'unexpected device_id "$deviceId" (expected "$expected")',
+        );
+      }
     }
   }
 }

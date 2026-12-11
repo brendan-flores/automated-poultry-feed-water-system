@@ -23,7 +23,7 @@ import 'water_tray_card.dart';
 
 final commandRepositoryProvider = Provider<CommandRepository>((ref) {
   final supabase = SupabaseClient.client;
-  final deviceId = SupabaseClient.deviceId;
+  final deviceId = ref.watch(pairedDeviceIdProvider);
   final CommandRepository fallback;
   if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
     final repo = SupabaseCommandRepository(
@@ -81,9 +81,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     _syncPolling();
   }
 
-  /// Poll only while the dashboard is visible AND the app is foregrounded.
+  /// Poll only while the dashboard is visible AND the app is foregrounded —
+  /// and never while the account has no paired controller (Supabase mode).
   void _syncPolling() {
-    ref.read(localTelemetryProvider.notifier).setActive(_appActive && mounted);
+    final pairedId = ref.read(pairedDeviceIdProvider);
+    final unpaired =
+        SupabaseClient.isInitialized && (pairedId == null || pairedId.isEmpty);
+    ref
+        .read(localTelemetryProvider.notifier)
+        .setActive(_appActive && mounted && !unpaired);
   }
 
   @override
@@ -98,6 +104,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     ref.watch(feedScheduleControllerProvider);
     final state = ref.watch(dashboardStateProvider);
     final localCtrl = ref.watch(localTelemetryProvider.notifier);
+    final pairedId = ref.watch(pairedDeviceIdProvider);
+    final unpaired =
+        SupabaseClient.isInitialized && (pairedId == null || pairedId.isEmpty);
 
     return Scaffold(
       appBar: AppBar(
@@ -204,7 +213,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           ),
         ],
       ),
-      body: _buildContent(context, ref, state, localCtrl),
+      body: unpaired
+          ? const _UnpairedGate()
+          : _buildContent(context, ref, state, localCtrl),
     );
   }
 
@@ -1165,6 +1176,330 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 }
 
+/// Shown when Supabase mode is active but no controller is bound to the
+/// signed-in account. Replaces the live dashboard until pairing completes.
+class _UnpairedGate extends ConsumerWidget {
+  const _UnpairedGate();
+
+  Future<void> _signOut(BuildContext context, WidgetRef ref) async {
+    final supabase = SupabaseClient.client;
+    if (supabase != null) {
+      await supabase.client.auth.signOut();
+    }
+    ref.read(currentUserProfileProvider.notifier).state = null;
+    if (context.mounted) {
+      context.go(AppRouter.auth);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(AppTheme.spaceXl),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                color: AppTheme.primaryContainer,
+                borderRadius: BorderRadius.circular(AppTheme.radiusXl),
+              ),
+              child: const Icon(
+                Icons.sensors,
+                color: AppTheme.onPrimary,
+                size: 40,
+              ),
+            ),
+            const SizedBox(height: AppTheme.spaceLg),
+            Text(
+              'No Coop Controller Paired',
+              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: AppTheme.spaceMd),
+            const Text(
+              '1. Press the Pair button on the ESP32 controller so the blue '
+              'LED blinks rapidly for 30 seconds.\n\n'
+              '2. Make sure your phone is on the same 2.4 GHz Wi-Fi network '
+              'as the controller.\n\n'
+              '3. Tap Pair Controller below and select your device.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 14,
+                color: AppTheme.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
+            const SizedBox(height: AppTheme.spaceXl),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: () => showPairControllerSheet(context),
+                icon: const Icon(Icons.link),
+                label: const Text('Pair Controller'),
+              ),
+            ),
+            const SizedBox(height: AppTheme.spaceSm),
+            TextButton.icon(
+              onPressed: () => _signOut(context, ref),
+              icon: const Icon(Icons.logout, size: 18),
+              label: const Text('Sign Out'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Bottom sheet driving [DevicePairingController]: LAN scan for controllers
+/// with an open pairing window, then pair + account binding.
+class PairControllerSheet extends ConsumerStatefulWidget {
+  const PairControllerSheet({super.key});
+
+  @override
+  ConsumerState<PairControllerSheet> createState() =>
+      _PairControllerSheetState();
+}
+
+class _PairControllerSheetState extends ConsumerState<PairControllerSheet> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(devicePairingControllerProvider.notifier).scan();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pairing = ref.watch(devicePairingControllerProvider);
+    final controller = ref.read(devicePairingControllerProvider.notifier);
+
+    ref.listen<DevicePairingState>(devicePairingControllerProvider, (
+      prev,
+      next,
+    ) {
+      if (next.status == DevicePairingStatus.success && mounted) {
+        AppToast.showSuccess(
+          context,
+          'Controller paired'
+          '${next.pairedDeviceName != null ? ': ${next.pairedDeviceName}' : ''}',
+        );
+        Navigator.of(context).pop();
+        controller.reset();
+      }
+    });
+
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+          AppTheme.spaceLg,
+          AppTheme.spaceMd,
+          AppTheme.spaceLg,
+          AppTheme.spaceLg,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: AppTheme.spaceMd),
+            Text(
+              'Pair Controller',
+              style: Theme.of(
+                context,
+              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: AppTheme.spaceSm),
+            _buildBody(context, ref, pairing, controller),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBody(
+    BuildContext context,
+    WidgetRef ref,
+    DevicePairingState pairing,
+    DevicePairingController controller,
+  ) {
+    switch (pairing.status) {
+      case DevicePairingStatus.scanning:
+        return const _PairingProgress(
+          icon: Icons.wifi_find,
+          title: 'Scanning for controllers…',
+          subtitle:
+              'Press the Pair button on the ESP32 so the blue LED blinks.',
+        );
+      case DevicePairingStatus.pairingLocal:
+        return const _PairingProgress(
+          icon: Icons.sync,
+          title: 'Connecting to controller…',
+          subtitle: 'Requesting a fresh pairing token over LAN.',
+        );
+      case DevicePairingStatus.bindingCloud:
+        return const _PairingProgress(
+          icon: Icons.cloud_upload_outlined,
+          title: 'Binding to your account…',
+          subtitle: 'Securing the controller to your CoopControl account.',
+        );
+      case DevicePairingStatus.selectingDevice:
+      case DevicePairingStatus.idle:
+      case DevicePairingStatus.error:
+      case DevicePairingStatus.success:
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (pairing.candidates.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  vertical: AppTheme.spaceMd,
+                ),
+                child: Text(
+                  pairing.error ??
+                      'No controllers with an open pairing window were found.',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else ...[
+              const Text(
+                'Select the controller to pair:',
+                style: TextStyle(fontSize: 13, color: AppTheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: AppTheme.spaceSm),
+              ...pairing.candidates.map(
+                (c) => ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.memory),
+                  title: Text('${c.host}:${c.port}'),
+                  subtitle: Text(
+                    c.deviceId.isNotEmpty ? c.deviceId : 'Unknown device',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => controller.pairWith(c),
+                ),
+              ),
+            ],
+            if (pairing.status == DevicePairingStatus.error &&
+                pairing.error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: AppTheme.spaceSm),
+                child: Text(
+                  pairing.error!,
+                  style: const TextStyle(fontSize: 12, color: AppTheme.error),
+                ),
+              ),
+            const SizedBox(height: AppTheme.spaceMd),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: controller.isBusy
+                        ? null
+                        : () => controller.scan(),
+                    icon: const Icon(Icons.refresh, size: 18),
+                    label: const Text('Scan Again'),
+                  ),
+                ),
+                const SizedBox(width: AppTheme.spaceSm),
+                Expanded(
+                  child: TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Close'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+    }
+  }
+}
+
+class _PairingProgress extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+
+  const _PairingProgress({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppTheme.spaceLg),
+      child: Column(
+        children: [
+          const SizedBox(
+            width: 28,
+            height: 28,
+            child: CircularProgressIndicator(strokeWidth: 3),
+          ),
+          const SizedBox(height: AppTheme.spaceMd),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 18, color: AppTheme.primary),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Opens the controller pairing bottom sheet.
+Future<void> showPairControllerSheet(BuildContext context) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (_) => const PairControllerSheet(),
+  );
+}
+
 /// Dialog for configuring the ESP32 local IP/port (persisted).
 class _Esp32SettingsDialog extends ConsumerStatefulWidget {
   const _Esp32SettingsDialog();
@@ -1245,17 +1580,112 @@ class _Esp32SettingsDialogState extends ConsumerState<_Esp32SettingsDialog> {
     }
   }
 
+  Future<void> _unpair() async {
+    final settings = ref.read(esp32SettingsProvider);
+    final deviceId = settings?.pairedDeviceId ?? '';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Unpair Controller?'),
+        content: Text(
+          'This removes the controller binding from your account'
+          '${settings?.pairedDeviceName.isNotEmpty == true ? ' (${settings!.pairedDeviceName})' : ''}.'
+          '\n\nThe controller stays on your Wi-Fi; you can pair it again '
+          'later with the physical Pair button.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Unpair'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final repo = ref.read(supabaseDeviceRepositoryProvider);
+      if (repo != null && deviceId.isNotEmpty) {
+        await repo.unpairDevice(deviceId);
+      }
+    } catch (_) {
+      // Cloud unpair is best-effort — local state is cleared regardless.
+    }
+    await ref.read(esp32SettingsProvider.notifier).clearPairing();
+    ref.read(localTelemetryProvider.notifier).setActive(false);
+    if (mounted) {
+      AppToast.showSuccess(context, 'Controller unpaired');
+      Navigator.pop(context);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(esp32SettingsProvider);
     final autoDiscovery = settings?.autoDiscovery ?? true;
     final discovery = ref.watch(deviceDiscoveryControllerProvider);
+    final paired = settings?.isPaired == true;
     return AlertDialog(
       title: const Text('ESP32 Connection'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (paired) ...[
+            const Text(
+              'Paired Controller',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              settings?.pairedDeviceName.isNotEmpty == true
+                  ? settings!.pairedDeviceName
+                  : 'CoopControl ESP32',
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            Text(
+              settings?.pairedDeviceId ?? '',
+              style: const TextStyle(
+                fontSize: 11,
+                color: AppTheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: AppTheme.spaceSm),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => showPairControllerSheet(context),
+                    icon: const Icon(Icons.link, size: 18),
+                    label: const Text('Re-pair Controller'),
+                  ),
+                ),
+                const SizedBox(width: AppTheme.spaceSm),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _unpair,
+                    icon: const Icon(
+                      Icons.link_off,
+                      size: 18,
+                      color: AppTheme.error,
+                    ),
+                    label: const Text(
+                      'Unpair',
+                      style: TextStyle(color: AppTheme.error),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: AppTheme.spaceMd),
+            const Divider(height: 1),
+            const SizedBox(height: AppTheme.spaceMd),
+          ],
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text(

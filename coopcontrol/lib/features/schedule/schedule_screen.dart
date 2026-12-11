@@ -10,11 +10,12 @@ import '../../data/models/schedule.dart';
 import '../../data/repositories/schedule_repository.dart';
 import '../../data/repositories/mock/mock_schedule_repository.dart';
 import '../../data/repositories/supabase/supabase_schedule_repository.dart';
+import '../home/dashboard_controller.dart';
 
 // Providers
 final scheduleRepositoryProvider = Provider<ScheduleRepository>((ref) {
   final supabase = SupabaseClient.client;
-  final deviceId = SupabaseClient.deviceId;
+  final deviceId = ref.watch(pairedDeviceIdProvider);
   if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
     final repo = SupabaseScheduleRepository(
       client: supabase.client,

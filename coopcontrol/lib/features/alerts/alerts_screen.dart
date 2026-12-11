@@ -15,7 +15,7 @@ import '../home/dashboard_controller.dart';
 // Providers
 final alertRepositoryProvider = Provider<AlertRepository>((ref) {
   final supabase = SupabaseClient.client;
-  final deviceId = SupabaseClient.deviceId;
+  final deviceId = ref.watch(pairedDeviceIdProvider);
   if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
     final repo = SupabaseAlertRepository(
       client: supabase.client,

@@ -19,14 +19,26 @@ import '../../data/repositories/supabase/supabase_device_state_repository.dart';
 /// How recent a local snapshot must be to count as "live".
 const Duration kLocalLiveWindow = Duration(seconds: 5);
 
+/// Reactive paired-device binding. Mirrors [SupabaseClient.deviceId], which is
+/// kept in sync with `esp32SettingsProvider.pairedDeviceId` by
+/// savePairedDevice / clearPairing / load — watching settings here makes the
+/// binding rebuild on pair, unpair, and account sign-out.
+final pairedDeviceIdProvider = Provider<String?>((ref) {
+  final settings = ref.watch(esp32SettingsProvider);
+  final id = SupabaseClient.deviceId;
+  if (id != null && id.isNotEmpty) return id;
+  final cached = settings?.pairedDeviceId ?? '';
+  return cached.isEmpty ? null : cached;
+});
+
 /// Cloud (Supabase) device-state repository — secondary telemetry source.
 final deviceStateRepositoryProvider = Provider<DeviceStateRepository>((ref) {
+  final pairedId = ref.watch(pairedDeviceIdProvider);
   final supabase = SupabaseClient.client;
-  final deviceId = SupabaseClient.deviceId;
-  if (supabase != null && deviceId != null && deviceId.isNotEmpty) {
+  if (supabase != null && pairedId != null && pairedId.isNotEmpty) {
     final repo = SupabaseDeviceStateRepository(
       client: supabase.client,
-      deviceId: deviceId,
+      deviceId: pairedId,
     );
     ref.onDispose(repo.dispose);
     return repo;
@@ -38,16 +50,30 @@ final deviceStateRepositoryProvider = Provider<DeviceStateRepository>((ref) {
 
 /// Cloud device-state stream (Realtime). Renamed semantics: this is now the
 /// SECONDARY source; local ESP32 telemetry takes precedence when live.
+/// Emits offline immediately while the account has no paired controller.
 final deviceStateProvider = StreamProvider<DeviceState>((ref) {
+  final pairedId = ref.watch(pairedDeviceIdProvider);
+  if (SupabaseClient.isInitialized &&
+      (pairedId == null || pairedId.isEmpty)) {
+    return Stream.value(DeviceState.offline());
+  }
   final repository = ref.watch(deviceStateRepositoryProvider);
   return repository.deviceStateStream;
 });
 
-/// Builds the ESP32 HTTP client from persisted settings.
+/// Builds the ESP32 HTTP client from persisted settings. Returns null while
+/// the account is unpaired (Supabase mode) or no endpoint is configured, so
+/// all LAN polling/commands stay inert until pairing completes.
 final esp32ClientProvider = Provider<Esp32Client?>((ref) {
   final settings = ref.watch(esp32SettingsProvider);
+  final pairedId = ref.watch(pairedDeviceIdProvider);
   if (settings == null) return null;
-  final expectedId = SupabaseClient.deviceId ?? '';
+  if (SupabaseClient.isInitialized &&
+      (pairedId == null || pairedId.isEmpty)) {
+    return null;
+  }
+  if (settings.host.isEmpty) return null;
+  final expectedId = pairedId ?? SupabaseClient.deviceId ?? '';
   return Esp32Client(
     host: settings.host,
     port: settings.port,
@@ -56,17 +82,16 @@ final esp32ClientProvider = Provider<Esp32Client?>((ref) {
   );
 });
 
-/// Reads endpoint credentials (local_api_token, last_local_ip/port) from the
-/// Supabase `devices` row. Null when Supabase or DEVICE_ID isn't configured.
+/// Reads the signed-in user's paired `devices` row (identity + endpoint
+/// credentials). Null when Supabase isn't initialized.
 final supabaseDeviceRepositoryProvider = Provider<SupabaseDeviceRepository?>((
   ref,
 ) {
   final supabase = SupabaseClient.client;
-  final deviceId = SupabaseClient.deviceId;
-  if (supabase == null || deviceId == null || deviceId.isEmpty) {
+  if (supabase == null) {
     return null;
   }
-  return SupabaseDeviceRepository(client: supabase.client, deviceId: deviceId);
+  return SupabaseDeviceRepository(client: supabase.client);
 });
 
 /// UI-facing discovery scan state.
@@ -89,24 +114,30 @@ class DeviceDiscoveryState {
 /// without user input.
 class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
   DeviceDiscoveryController(this._ref) : super(const DeviceDiscoveryState()) {
-    // Auto-scan once settings load and autoDiscovery is enabled; also pull
-    // cloud-synced credentials (token + last known LAN IP) once per session.
+    // Auto-scan once settings load, autoDiscovery is enabled, AND a device
+    // is paired; also reconcile the account's owned device once per session.
     _ref.listen<Esp32Settings?>(esp32SettingsProvider, (_, next) {
       if (next == null) return;
-      unawaited(_syncCloudCredentials());
+      unawaited(_syncOwnedDevice());
       if (next.autoDiscovery == true) unawaited(_autoScan());
     }, fireImmediately: true);
 
-    // Re-sync credentials the moment a user signs in — the devices row is
-    // only readable/claimable with an authenticated session, so the startup
-    // sync above may have run before login and found nothing.
+    // Re-sync the owned device the moment a user signs in — the devices row
+    // is only readable with an authenticated session, so the startup sync
+    // above may have run before login and found nothing. On sign-out, drop
+    // the local pairing cache so the next account starts clean.
     final supabase = SupabaseClient.client;
     if (supabase != null) {
       _authSub = supabase.client.auth.onAuthStateChange.listen((state) {
         if (state.event == AuthChangeEvent.signedIn ||
             state.event == AuthChangeEvent.initialSession) {
-          _cloudSyncDone = false;
-          unawaited(_syncCloudCredentials());
+          _ownedSyncDone = false;
+          unawaited(_syncOwnedDevice());
+        } else if (state.event == AuthChangeEvent.signedOut) {
+          _ownedSyncDone = false;
+          unawaited(
+            _ref.read(esp32SettingsProvider.notifier).clearPairing(),
+          );
         }
       });
     }
@@ -116,7 +147,7 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
   StreamSubscription<AuthState>? _authSub;
   bool _scanInFlight = false;
   bool _autoScanDone = false;
-  bool _cloudSyncDone = false;
+  bool _ownedSyncDone = false;
   bool _disposed = false;
   int _lastAutoScanMs = 0;
 
@@ -124,11 +155,20 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
   /// link doesn't spam the LAN with probes.
   static const int _autoScanCooldownMs = 15000;
 
+  /// True when LAN discovery may run: always in mock mode; in Supabase mode
+  /// only after a controller is paired to the signed-in account.
+  bool get _discoveryAllowed {
+    if (!SupabaseClient.isInitialized) return true;
+    final id = _ref.read(pairedDeviceIdProvider);
+    return id != null && id.isNotEmpty;
+  }
+
   /// Explicit user request — always runs (unless one is in flight).
   Future<void> scanNow() => _scan();
 
   /// Triggered by the telemetry repository after maxConsecutiveFailures.
   void onDeviceUnavailable() {
+    if (!_discoveryAllowed) return;
     final settings = _ref.read(esp32SettingsProvider);
     if (settings?.autoDiscovery != true) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -138,30 +178,46 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
 
   Future<void> _autoScan() async {
     if (_autoScanDone) return;
+    if (!_discoveryAllowed) return;
     final settings = _ref.read(esp32SettingsProvider);
     if (settings?.autoDiscovery != true) return;
     _autoScanDone = true;
     await _scan();
   }
 
-  /// Pull local_api_token + last_local_ip/port from the Supabase `devices`
-  /// row once per session. The token replaces the dart-define fallback and
-  /// the IP becomes the tertiary discovery candidate (cloud fallback).
-  Future<void> _syncCloudCredentials() async {
-    if (_cloudSyncDone || _disposed) return;
-    _cloudSyncDone = true;
+  /// Reconcile the signed-in account's paired device once per session:
+  ///   - owned row found  -> persist identity + endpoint via savePairedDevice
+  ///     and kick a LAN discovery scan;
+  ///   - no owned row     -> clear any stale local pairing (fresh account or
+  ///     ownership transferred to another user).
+  /// In mock mode (no Supabase) this is a no-op.
+  Future<void> _syncOwnedDevice() async {
+    if (_ownedSyncDone || _disposed) return;
+    _ownedSyncDone = true;
     final repo = _ref.read(supabaseDeviceRepositoryProvider);
-    if (repo == null) return;
+    if (repo == null) return; // mock mode — nothing to reconcile
     try {
-      final creds = await repo.fetchCredentials();
-      if (creds == null || _disposed) return;
-      await _ref
-          .read(esp32SettingsProvider.notifier)
-          .applySyncedCredentials(
-            token: creds.localApiToken,
-            cloudHost: creds.lastLocalIp,
-            cloudPort: creds.lastLocalPort,
-          );
+      final owned = await repo.fetchOwnedDevice();
+      if (_disposed) return;
+      final settings = _ref.read(esp32SettingsProvider);
+      if (owned == null || owned.deviceId.isEmpty) {
+        if (settings?.isPaired == true) {
+          await _ref.read(esp32SettingsProvider.notifier).clearPairing();
+        }
+        return;
+      }
+      await _ref.read(esp32SettingsProvider.notifier).savePairedDevice(
+        deviceId: owned.deviceId,
+        deviceName: owned.name,
+        token: owned.localApiToken ?? settings?.token ?? '',
+        host: owned.lastLocalIp ?? settings?.host ?? '',
+        port: owned.lastLocalPort,
+      );
+      // Endpoint/token may have changed — refresh LAN discovery so the
+      // telemetry client reconnects to the paired controller.
+      if (_ref.read(esp32SettingsProvider)?.autoDiscovery == true) {
+        unawaited(_scan());
+      }
     } catch (_) {
       // Cloud sync is best-effort — LAN discovery still works without it.
     }
@@ -178,7 +234,7 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
     );
     try {
       final settings = _ref.read(esp32SettingsProvider);
-      final expectedId = SupabaseClient.deviceId ?? '';
+      final expectedId = _ref.read(pairedDeviceIdProvider) ?? '';
       final service = DeviceDiscoveryService(
         expectedDeviceId: expectedId.isNotEmpty ? expectedId : null,
         cloudFallbackHost: settings?.cloudFallbackHost,
@@ -224,8 +280,13 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
     }
   }
 
+  bool _disposedFlag = false;
+
   @override
   void dispose() {
+    // Guard against double dispose (provider auto-dispose + ref.onDispose).
+    if (_disposedFlag) return;
+    _disposedFlag = true;
     _disposed = true;
     _authSub?.cancel();
     super.dispose();
@@ -325,8 +386,14 @@ class LocalTelemetryController extends StateNotifier<AsyncValue<DeviceState?>> {
     this.state = AsyncValue.data(state);
   }
 
+  bool _disposedFlag = false;
+
   @override
   void dispose() {
+    // StateNotifierProvider may dispose the notifier itself in addition to
+    // the ref.onDispose callback — guard against a double dispose.
+    if (_disposedFlag) return;
+    _disposedFlag = true;
     _clientSub.close();
     _repo?.stop();
     super.dispose();
@@ -737,6 +804,205 @@ class FeedScheduleController extends StateNotifier<FeedScheduleState> {
 final feedScheduleControllerProvider =
     StateNotifierProvider<FeedScheduleController, FeedScheduleState>((ref) {
       final controller = FeedScheduleController(ref);
+      ref.onDispose(controller.dispose);
+      return controller;
+    });
+
+// ============================================================================
+// DEVICE PAIRING (physical trigger -> LAN pair -> cloud account binding)
+// ============================================================================
+
+/// Pairing flow stages surfaced to the UI.
+enum DevicePairingStatus {
+  idle,
+  scanning,
+  selectingDevice,
+  pairingLocal,
+  bindingCloud,
+  success,
+  error,
+}
+
+class DevicePairingState {
+  final DevicePairingStatus status;
+
+  /// Controllers discovered with an open pairing window (selectingDevice).
+  final List<VerifiedEndpoint> candidates;
+  final String? error;
+  final String? pairedDeviceName;
+
+  const DevicePairingState({
+    this.status = DevicePairingStatus.idle,
+    this.candidates = const [],
+    this.error,
+    this.pairedDeviceName,
+  });
+
+  DevicePairingState copyWith({
+    DevicePairingStatus? status,
+    List<VerifiedEndpoint>? candidates,
+    String? error,
+    bool clearError = false,
+    String? pairedDeviceName,
+  }) {
+    return DevicePairingState(
+      status: status ?? this.status,
+      candidates: candidates ?? this.candidates,
+      error: clearError ? null : (error ?? this.error),
+      pairedDeviceName: pairedDeviceName ?? this.pairedDeviceName,
+    );
+  }
+}
+
+/// Orchestrates zero-trust pairing:
+///   1. scan LAN for ESP32s with `pairing_open == true`
+///   2. POST /v1/pair  -> fresh 32-hex local token + device_id
+///   3. claim_paired_device RPC -> bind devices.id to auth.uid()
+///   4. persist identity/endpoint/token via savePairedDevice and resume
+///      telemetry + bound discovery.
+class DevicePairingController extends StateNotifier<DevicePairingState> {
+  DevicePairingController(this._ref, {this._discoveryService})
+    : super(const DevicePairingState());
+
+  final Ref _ref;
+  final DeviceDiscoveryService? _discoveryService;
+  bool _disposed = false;
+
+  bool get isBusy =>
+      state.status == DevicePairingStatus.scanning ||
+      state.status == DevicePairingStatus.pairingLocal ||
+      state.status == DevicePairingStatus.bindingCloud;
+
+  /// Step 1: scan the LAN for controllers whose pairing window is open.
+  Future<void> scan() async {
+    if (isBusy) return;
+    state = state.copyWith(
+      status: DevicePairingStatus.scanning,
+      clearError: true,
+    );
+    try {
+      final service = _discoveryService ?? DeviceDiscoveryService();
+      final found = await service.discoverPairableDevices();
+      if (_disposed) return;
+      if (found.isEmpty) {
+        state = state.copyWith(
+          status: DevicePairingStatus.selectingDevice,
+          candidates: const [],
+          error:
+              'No controller found. Press the Pair button on the ESP32 so '
+              'the blue LED blinks rapidly, and make sure your phone is on '
+              'the same 2.4 GHz Wi-Fi.',
+        );
+      } else {
+        state = state.copyWith(
+          status: DevicePairingStatus.selectingDevice,
+          candidates: found,
+          clearError: true,
+        );
+      }
+    } catch (e) {
+      if (!_disposed) {
+        state = state.copyWith(
+          status: DevicePairingStatus.error,
+          error: _friendlyError(e),
+        );
+      }
+    }
+  }
+
+  /// Steps 2-4 for one discovered controller. On success the app is paired:
+  /// pairedDeviceIdProvider goes live, telemetry resumes, and the dashboard
+  /// gate clears.
+  Future<void> pairWith(VerifiedEndpoint endpoint) async {
+    if (_disposed || isBusy) return;
+    state = state.copyWith(status: DevicePairingStatus.pairingLocal);
+    try {
+      // Step 2: local pairing — rotates the device token, returns device_id.
+      final client = Esp32Client(host: endpoint.host, port: endpoint.port);
+      final pair = await client.pairDevice();
+      if (_disposed) return;
+
+      // Step 3: proof-of-proximity account binding.
+      state = state.copyWith(status: DevicePairingStatus.bindingCloud);
+      final repo = _ref.read(supabaseDeviceRepositoryProvider);
+      if (repo == null) {
+        throw StateError('Supabase is not configured — cannot bind account');
+      }
+      final owned = await repo.claimPairedDevice(
+        deviceId: pair.deviceId,
+        localApiToken: pair.token,
+        lastLocalIp: endpoint.host,
+        lastLocalPort: endpoint.port,
+      );
+      if (owned == null) {
+        throw StateError(
+          'Account binding failed — this controller may be bound to '
+          'another account',
+        );
+      }
+
+      // Step 4: persist identity + endpoint + token; publishes deviceId.
+      await _ref.read(esp32SettingsProvider.notifier).savePairedDevice(
+        deviceId: pair.deviceId,
+        deviceName: owned.name.isNotEmpty
+            ? owned.name
+            : 'CoopControl ESP32',
+        token: pair.token,
+        host: endpoint.host,
+        port: endpoint.port,
+      );
+
+      // Resume local telemetry and refresh bound discovery immediately.
+      _ref.read(localTelemetryProvider.notifier).setActive(true);
+      unawaited(_ref.read(deviceDiscoveryControllerProvider.notifier).scanNow());
+
+      if (!_disposed) {
+        state = state.copyWith(
+          status: DevicePairingStatus.success,
+          pairedDeviceName: owned.name,
+          clearError: true,
+        );
+      }
+    } catch (e) {
+      if (!_disposed) {
+        state = state.copyWith(
+          status: DevicePairingStatus.error,
+          error: _friendlyError(e),
+        );
+      }
+    }
+  }
+
+  /// Return to idle (e.g. after the success sheet is dismissed).
+  void reset() {
+    if (_disposed) return;
+    state = const DevicePairingState();
+  }
+
+  static String _friendlyError(Object e) {
+    if (e is Esp32ClientException && e.statusCode == 403) {
+      return 'Pairing window closed — press the Pair button on the ESP32 '
+          'again and retry within 30 seconds';
+    }
+    final msg = e.toString().replaceFirst('Esp32Exception: ', '');
+    if (msg.contains('Pairing window closed')) return msg;
+    return msg;
+  }
+
+  bool _disposedFlag = false;
+
+  @override
+  void dispose() {
+    if (_disposedFlag) return;
+    _disposedFlag = true;
+    _disposed = true;
+    super.dispose();
+  }
+}
+
+final devicePairingControllerProvider =
+    StateNotifierProvider<DevicePairingController, DevicePairingState>((ref) {
+      final controller = DevicePairingController(ref);
       ref.onDispose(controller.dispose);
       return controller;
     });

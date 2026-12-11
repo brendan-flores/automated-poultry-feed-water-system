@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -11,7 +12,19 @@ class SupabaseClient {
   static SupabaseClient? _instance;
   static Supabase? _client;
 
-  static String? deviceId;
+  /// Runtime-bound paired device id. Starts null — populated from
+  /// SharedPreferences (offline cache) or SupabaseDeviceRepository after
+  /// account sign-in/pairing. DEVICE_ID is deliberately NOT read from
+  /// --dart-define or secrets.json anymore (zero-trust pairing model).
+  static final ValueNotifier<String?> deviceIdNotifier = ValueNotifier<String?>(
+    null,
+  );
+
+  static String? get deviceId => deviceIdNotifier.value;
+
+  static void setDeviceId(String? id) {
+    deviceIdNotifier.value = id;
+  }
 
   SupabaseClient._();
 
@@ -37,6 +50,8 @@ class SupabaseClient {
 
   /// Initialize Supabase with credentials from --dart-define, falling back to
   /// the bundled assets/config/secrets.json so plain `flutter run` works.
+  /// DEVICE_ID is not required: the app starts unpaired and binds a controller
+  /// at runtime via physical pairing + claim_paired_device.
   /// Returns true if initialization succeeded, false if keys are missing
   static Future<bool> initialize() async {
     var supabaseUrl = const String.fromEnvironment(
@@ -47,23 +62,14 @@ class SupabaseClient {
       AppConstants.supabaseAnonKeyKey,
       defaultValue: '',
     );
-    deviceId = const String.fromEnvironment(
-      AppConstants.deviceIdKey,
-      defaultValue: '',
-    );
 
-    if (supabaseUrl.isEmpty ||
-        supabaseAnonKey.isEmpty ||
-        (deviceId ?? '').isEmpty) {
+    if (supabaseUrl.isEmpty || supabaseAnonKey.isEmpty) {
       final bundled = await _loadBundledSecrets();
       if (supabaseUrl.isEmpty) {
         supabaseUrl = bundled[AppConstants.supabaseUrlKey] ?? '';
       }
       if (supabaseAnonKey.isEmpty) {
         supabaseAnonKey = bundled[AppConstants.supabaseAnonKeyKey] ?? '';
-      }
-      if ((deviceId ?? '').isEmpty) {
-        deviceId = bundled[AppConstants.deviceIdKey] ?? '';
       }
     }
 
@@ -80,9 +86,14 @@ class SupabaseClient {
     return true;
   }
 
+  /// Test hook: report live mode without a real Supabase instance so widget
+  /// and provider tests can exercise the paired/unpaired gates.
+  @visibleForTesting
+  static bool debugForceLiveMode = false;
+
   /// Get the Supabase client (null if not initialized)
   static Supabase? get client => _client;
 
   /// Check if Supabase is initialized
-  static bool get isInitialized => _client != null;
+  static bool get isInitialized => _client != null || debugForceLiveMode;
 }
