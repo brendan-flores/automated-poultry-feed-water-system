@@ -20,28 +20,34 @@ class SchedulesScreen extends ConsumerWidget {
 
     return Scaffold(
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(AppTheme.spaceMd),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildStatusBanner(state),
-              if (state.esp32TimeSynced == false ||
-                  state.syncStatus != FeedScheduleSyncStatus.synced)
-                const SizedBox(height: AppTheme.spaceSm),
-              const SizedBox(height: AppTheme.spaceMd),
-              _buildHeader(context, state),
-              const SizedBox(height: AppTheme.spaceMd),
-              _buildSummaryBanner(state),
-              const SizedBox(height: AppTheme.spaceLg),
-              if (state.schedules.isEmpty)
-                _buildEmptyState()
-              else
-                ...state.schedules.map(
-                  (s) => _buildScheduleCard(context, ref, s),
-                ),
-              const SizedBox(height: 100), // room for FAB
-            ],
+        child: RefreshIndicator(
+          onRefresh: () => ref
+              .read(feedScheduleControllerProvider.notifier)
+              .refreshFromEsp32(),
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.all(AppTheme.spaceMd),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildStatusBanner(state),
+                if (state.esp32TimeSynced == false ||
+                    state.syncStatus != FeedScheduleSyncStatus.synced)
+                  const SizedBox(height: AppTheme.spaceSm),
+                const SizedBox(height: AppTheme.spaceMd),
+                _buildHeader(context, state),
+                const SizedBox(height: AppTheme.spaceMd),
+                _buildSummaryBanner(state),
+                const SizedBox(height: AppTheme.spaceLg),
+                if (state.schedules.isEmpty)
+                  _buildEmptyState()
+                else
+                  ...state.schedules.map(
+                    (s) => _buildScheduleCard(context, ref, s),
+                  ),
+                const SizedBox(height: 100), // room for FAB
+              ],
+            ),
           ),
         ),
       ),

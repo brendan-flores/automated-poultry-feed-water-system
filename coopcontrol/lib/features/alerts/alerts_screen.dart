@@ -54,10 +54,23 @@ class AlertsScreen extends ConsumerStatefulWidget {
 class _AlertsScreenState extends ConsumerState<AlertsScreen> {
   String _filter = 'active';
 
+  /// Last alert list seen from the Realtime stream or a successful manual
+  /// refresh — keeps alerts visible if the stream disconnects or a pull
+  /// fails while offline.
+  List<AppAlert>? _cachedAlerts;
+
   @override
   Widget build(BuildContext context) {
     final alertsAsync = ref.watch(alertsProvider);
     final unreadCountAsync = ref.watch(unreadCountProvider);
+
+    // Mirror each new stream emission into the cache so it survives stream
+    // errors/disconnects. Manual refreshes update the same cache, so the
+    // freshest source wins without a stale retained stream value masking it.
+    ref.listen(alertsProvider, (_, next) {
+      next.whenData((alerts) => _cachedAlerts = alerts);
+    });
+    final visibleAlerts = _cachedAlerts ?? alertsAsync.valueOrNull;
 
     return Scaffold(
       appBar: AppBar(
@@ -101,11 +114,66 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
           ),
         ],
       ),
-      body: alertsAsync.when(
-        data: (alerts) => _buildContent(context, ref, alerts, unreadCountAsync),
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (error, stack) => Center(child: Text('Error: $error')),
+      body: RefreshIndicator(
+        onRefresh: _handleRefresh,
+        child: _buildRefreshableBody(
+          context,
+          ref,
+          alertsAsync,
+          visibleAlerts,
+          unreadCountAsync,
+        ),
       ),
+    );
+  }
+
+  /// Pull-to-refresh: one-shot REST fetch of the alerts table. On success
+  /// the cached list updates immediately (notifications dedupe by id) and an
+  /// errored Realtime stream is re-subscribed. Offline/timeout failures are
+  /// swallowed — cached alerts remain visible.
+  Future<void> _handleRefresh() async {
+    try {
+      final fresh = await ref
+          .read(alertRepositoryProvider)
+          .getAlerts()
+          .timeout(const Duration(seconds: 6));
+      if (!mounted) return;
+      for (final alert in fresh) {
+        NotificationService.instance.notifyAlert(alert);
+      }
+      setState(() => _cachedAlerts = fresh);
+      if (ref.read(alertsProvider).hasError) {
+        ref.invalidate(alertsProvider);
+      }
+    } catch (_) {}
+  }
+
+  /// Every branch renders inside a scrollable so pull-to-refresh works in
+  /// loading, error, empty, and populated states alike.
+  Widget _buildRefreshableBody(
+    BuildContext context,
+    WidgetRef ref,
+    AsyncValue<List<AppAlert>> alertsAsync,
+    List<AppAlert>? alerts,
+    AsyncValue<int> unreadCountAsync,
+  ) {
+    if (alerts != null) {
+      return _buildContent(context, ref, alerts, unreadCountAsync);
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: Center(
+              child: alertsAsync.isLoading
+                  ? const CircularProgressIndicator()
+                  : Text('Error: ${alertsAsync.error}'),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -121,6 +189,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
     );
 
     return SingleChildScrollView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(AppTheme.spaceMd),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

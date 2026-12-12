@@ -230,66 +230,83 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     final isLiveLocal =
         state.source == TelemetrySource.local && age < kLocalLiveWindow;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(
-        AppTheme.spaceMd,
-        AppTheme.spaceMd,
-        AppTheme.spaceMd,
-        AppTheme.spaceXl,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Device telemetry source and ESP32 connection details.
-          _buildConnectionCard(
-            context,
-            ref,
-            state,
-            isLiveLocal,
-            age,
-            localCtrl,
-          ),
+    return RefreshIndicator(
+      onRefresh: () => _refreshDashboard(localCtrl),
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(
+          AppTheme.spaceMd,
+          AppTheme.spaceMd,
+          AppTheme.spaceMd,
+          AppTheme.spaceXl,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Device telemetry source and ESP32 connection details.
+            _buildConnectionCard(
+              context,
+              ref,
+              state,
+              isLiveLocal,
+              age,
+              localCtrl,
+            ),
 
-          if (state.hasSafetyInterlocks || state.faults.isNotEmpty) ...[
+            if (state.hasSafetyInterlocks || state.faults.isNotEmpty) ...[
+              const SizedBox(height: AppTheme.spaceMd),
+              _buildSafetyBanner(context, state),
+            ],
+
+            const SizedBox(height: AppTheme.spaceLg),
+            const DashboardSectionHeader(
+              title: 'Feed',
+              subtitle: 'Bowl, hopper and auger telemetry',
+            ),
             const SizedBox(height: AppTheme.spaceMd),
-            _buildSafetyBanner(context, state),
+            _buildScaleCard(context, state),
+            const SizedBox(height: AppTheme.spaceMd),
+            _buildHopperCard(context, state),
+            const SizedBox(height: AppTheme.spaceMd),
+            _buildAugerCard(context, state),
+
+            const SizedBox(height: AppTheme.spaceLg),
+            const DashboardSectionHeader(
+              title: 'Water',
+              subtitle: 'Reservoir, tray and pump telemetry',
+            ),
+            const SizedBox(height: AppTheme.spaceMd),
+            _buildReservoirCard(context, state),
+            const SizedBox(height: AppTheme.spaceMd),
+            WaterTrayCard(state: state),
+            const SizedBox(height: AppTheme.spaceMd),
+            _buildPumpCard(context, state),
+
+            const SizedBox(height: AppTheme.spaceLg),
+
+            // H. Onboard feeding schedules (ESP32 NVS + LAN sync)
+            _buildSchedulesCard(context, ref),
+            const SizedBox(height: AppTheme.spaceLg),
+
+            // Action buttons (Feed Now / Emergency Stop / Reset / Tare)
+            _buildActionButtons(context, ref, state),
           ],
-
-          const SizedBox(height: AppTheme.spaceLg),
-          const DashboardSectionHeader(
-            title: 'Feed',
-            subtitle: 'Bowl, hopper and auger telemetry',
-          ),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildScaleCard(context, state),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildHopperCard(context, state),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildAugerCard(context, state),
-
-          const SizedBox(height: AppTheme.spaceLg),
-          const DashboardSectionHeader(
-            title: 'Water',
-            subtitle: 'Reservoir, tray and pump telemetry',
-          ),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildReservoirCard(context, state),
-          const SizedBox(height: AppTheme.spaceMd),
-          WaterTrayCard(state: state),
-          const SizedBox(height: AppTheme.spaceMd),
-          _buildPumpCard(context, state),
-
-          const SizedBox(height: AppTheme.spaceLg),
-
-          // H. Onboard feeding schedules (ESP32 NVS + LAN sync)
-          _buildSchedulesCard(context, ref),
-          const SizedBox(height: AppTheme.spaceLg),
-
-          // Action buttons (Feed Now / Emergency Stop / Reset / Tare)
-          _buildActionButtons(context, ref, state),
-        ],
+        ),
       ),
     );
+  }
+
+  /// Pull-to-refresh for the paired dashboard: one-shot local telemetry
+  /// fetch, a discovery scan when no ESP32 client exists, and a manual
+  /// cloud-state refresh. All failures are swallowed — cached state stays.
+  Future<void> _refreshDashboard(LocalTelemetryController localCtrl) async {
+    try {
+      await localCtrl.refreshNow();
+      if (ref.read(esp32ClientProvider) == null) {
+        await ref.read(deviceDiscoveryControllerProvider.notifier).scanNow();
+      }
+      await refreshCloudDeviceState(ref);
+    } catch (_) {}
   }
 
   // ------------------------------------------------------------------
@@ -1192,67 +1209,89 @@ class _UnpairedGate extends ConsumerWidget {
     }
   }
 
+  /// Pull-to-refresh while unpaired: re-check the account's owned device in
+  /// Supabase and run a LAN discovery scan. Errors are swallowed so the
+  /// indicator always dismisses cleanly.
+  Future<void> _refreshPairing(WidgetRef ref) async {
+    try {
+      final discovery = ref.read(deviceDiscoveryControllerProvider.notifier);
+      await Future.wait([discovery.syncOwnedDevice(), discovery.scanNow()]);
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(AppTheme.spaceXl),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                color: AppTheme.primaryContainer,
-                borderRadius: BorderRadius.circular(AppTheme.radiusXl),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return RefreshIndicator(
+          onRefresh: () => _refreshPairing(ref),
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.all(AppTheme.spaceXl),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: constraints.maxHeight - AppTheme.spaceXl * 2,
               ),
-              child: const Icon(
-                Icons.sensors,
-                color: AppTheme.onPrimary,
-                size: 40,
+              child: Center(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(
+                        color: AppTheme.primaryContainer,
+                        borderRadius: BorderRadius.circular(AppTheme.radiusXl),
+                      ),
+                      child: const Icon(
+                        Icons.sensors,
+                        color: AppTheme.onPrimary,
+                        size: 40,
+                      ),
+                    ),
+                    const SizedBox(height: AppTheme.spaceLg),
+                    Text(
+                      'No Coop Controller Paired',
+                      style: Theme.of(context).textTheme.titleLarge
+                          ?.copyWith(fontWeight: FontWeight.w600),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: AppTheme.spaceMd),
+                    const Text(
+                      '1. Press the Pair button on the ESP32 controller so the blue '
+                      'LED blinks rapidly for 30 seconds.\n\n'
+                      '2. Make sure your phone is on the same 2.4 GHz Wi-Fi network '
+                      'as the controller.\n\n'
+                      '3. Tap Pair Controller below and select your device.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: AppTheme.onSurfaceVariant,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: AppTheme.spaceXl),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: () => showPairControllerSheet(context),
+                        icon: const Icon(Icons.link),
+                        label: const Text('Pair Controller'),
+                      ),
+                    ),
+                    const SizedBox(height: AppTheme.spaceSm),
+                    TextButton.icon(
+                      onPressed: () => _signOut(context, ref),
+                      icon: const Icon(Icons.logout, size: 18),
+                      label: const Text('Sign Out'),
+                    ),
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: AppTheme.spaceLg),
-            Text(
-              'No Coop Controller Paired',
-              style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: AppTheme.spaceMd),
-            const Text(
-              '1. Press the Pair button on the ESP32 controller so the blue '
-              'LED blinks rapidly for 30 seconds.\n\n'
-              '2. Make sure your phone is on the same 2.4 GHz Wi-Fi network '
-              'as the controller.\n\n'
-              '3. Tap Pair Controller below and select your device.',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 14,
-                color: AppTheme.onSurfaceVariant,
-                height: 1.5,
-              ),
-            ),
-            const SizedBox(height: AppTheme.spaceXl),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: () => showPairControllerSheet(context),
-                icon: const Icon(Icons.link),
-                label: const Text('Pair Controller'),
-              ),
-            ),
-            const SizedBox(height: AppTheme.spaceSm),
-            TextButton.icon(
-              onPressed: () => _signOut(context, ref),
-              icon: const Icon(Icons.logout, size: 18),
-              label: const Text('Sign Out'),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1321,9 +1360,8 @@ class _PairControllerSheetState extends ConsumerState<PairControllerSheet> {
             const SizedBox(height: AppTheme.spaceMd),
             Text(
               'Pair Controller',
-              style: Theme.of(
-                context,
-              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+              style: Theme.of(context).textTheme.titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: AppTheme.spaceSm),
             _buildBody(context, ref, pairing, controller),
@@ -1369,9 +1407,7 @@ class _PairControllerSheetState extends ConsumerState<PairControllerSheet> {
           children: [
             if (pairing.candidates.isEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: AppTheme.spaceMd,
-                ),
+                padding: const EdgeInsets.symmetric(vertical: AppTheme.spaceMd),
                 child: Text(
                   pairing.error ??
                       'No controllers with an open pairing window were found.',
@@ -1384,7 +1420,10 @@ class _PairControllerSheetState extends ConsumerState<PairControllerSheet> {
             else ...[
               const Text(
                 'Select the controller to pair:',
-                style: TextStyle(fontSize: 13, color: AppTheme.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 13,
+                  color: AppTheme.onSurfaceVariant,
+                ),
               ),
               const SizedBox(height: AppTheme.spaceSm),
               ...pairing.candidates.map(

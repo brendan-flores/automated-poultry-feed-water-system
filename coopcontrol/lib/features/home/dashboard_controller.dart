@@ -53,8 +53,7 @@ final deviceStateRepositoryProvider = Provider<DeviceStateRepository>((ref) {
 /// Emits offline immediately while the account has no paired controller.
 final deviceStateProvider = StreamProvider<DeviceState>((ref) {
   final pairedId = ref.watch(pairedDeviceIdProvider);
-  if (SupabaseClient.isInitialized &&
-      (pairedId == null || pairedId.isEmpty)) {
+  if (SupabaseClient.isInitialized && (pairedId == null || pairedId.isEmpty)) {
     return Stream.value(DeviceState.offline());
   }
   final repository = ref.watch(deviceStateRepositoryProvider);
@@ -68,8 +67,7 @@ final esp32ClientProvider = Provider<Esp32Client?>((ref) {
   final settings = ref.watch(esp32SettingsProvider);
   final pairedId = ref.watch(pairedDeviceIdProvider);
   if (settings == null) return null;
-  if (SupabaseClient.isInitialized &&
-      (pairedId == null || pairedId.isEmpty)) {
+  if (SupabaseClient.isInitialized && (pairedId == null || pairedId.isEmpty)) {
     return null;
   }
   if (settings.host.isEmpty) return null;
@@ -135,9 +133,7 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
           unawaited(_syncOwnedDevice());
         } else if (state.event == AuthChangeEvent.signedOut) {
           _ownedSyncDone = false;
-          unawaited(
-            _ref.read(esp32SettingsProvider.notifier).clearPairing(),
-          );
+          unawaited(_ref.read(esp32SettingsProvider.notifier).clearPairing());
         }
       });
     }
@@ -146,6 +142,7 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
   final Ref _ref;
   StreamSubscription<AuthState>? _authSub;
   bool _scanInFlight = false;
+  Future<void>? _activeScanFuture;
   bool _autoScanDone = false;
   bool _ownedSyncDone = false;
   bool _disposed = false;
@@ -165,6 +162,10 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
 
   /// Explicit user request — always runs (unless one is in flight).
   Future<void> scanNow() => _scan();
+
+  /// Re-run the owned-device reconciliation on demand (e.g. pull-to-refresh
+  /// while the account gate shows "no controller paired").
+  Future<void> syncOwnedDevice() => _syncOwnedDevice();
 
   /// Triggered by the telemetry repository after maxConsecutiveFailures.
   void onDeviceUnavailable() {
@@ -206,13 +207,15 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
         }
         return;
       }
-      await _ref.read(esp32SettingsProvider.notifier).savePairedDevice(
-        deviceId: owned.deviceId,
-        deviceName: owned.name,
-        token: owned.localApiToken ?? settings?.token ?? '',
-        host: owned.lastLocalIp ?? settings?.host ?? '',
-        port: owned.lastLocalPort,
-      );
+      await _ref
+          .read(esp32SettingsProvider.notifier)
+          .savePairedDevice(
+            deviceId: owned.deviceId,
+            deviceName: owned.name,
+            token: owned.localApiToken ?? settings?.token ?? '',
+            host: owned.lastLocalIp ?? settings?.host ?? '',
+            port: owned.lastLocalPort,
+          );
       // Endpoint/token may have changed — refresh LAN discovery so the
       // telemetry client reconnects to the paired controller.
       if (_ref.read(esp32SettingsProvider)?.autoDiscovery == true) {
@@ -223,7 +226,18 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
     }
   }
 
-  Future<void> _scan() async {
+  /// Returns the in-flight scan's future when one is already running so
+  /// callers (e.g. pull-to-refresh) can await the active scan instead of
+  /// returning immediately.
+  Future<void> _scan() {
+    final active = _activeScanFuture;
+    if (_scanInFlight && active != null) return active;
+    final future = _performScan();
+    _activeScanFuture = future;
+    return future;
+  }
+
+  Future<void> _performScan() async {
     if (_scanInFlight) return;
     _scanInFlight = true;
     _lastAutoScanMs = DateTime.now().millisecondsSinceEpoch;
@@ -270,6 +284,7 @@ class DeviceDiscoveryController extends StateNotifier<DeviceDiscoveryState> {
       }
     } finally {
       _scanInFlight = false;
+      _activeScanFuture = null;
       if (!_disposed && state.isDiscovering) {
         state = DeviceDiscoveryState(
           isDiscovering: false,
@@ -341,6 +356,25 @@ class LocalTelemetryController extends StateNotifier<AsyncValue<DeviceState?>> {
     }
   }
 
+  /// Single on-demand fetch (pull-to-refresh). Uses the repository's
+  /// [Esp32TelemetryRepository.fetchOnce] so the result flows through the
+  /// same [_onTelemetry] path as a regular poll — updating `_lastLocal`,
+  /// clearing `_error`, adopting the device id, and emitting new state.
+  /// A failed fetch preserves the last good snapshot; it never throws.
+  Future<void> refreshNow() async {
+    final repo = _repo;
+    if (repo == null) return;
+    final snap = await repo.fetchOnce();
+    if (!mounted) return;
+    if (snap != null) {
+      _onTelemetry(snap);
+    } else {
+      // Keep the last-known reading (marked stale by its age) rather than
+      // surfacing an error state over cached telemetry.
+      state = AsyncValue.data(_lastLocal);
+    }
+  }
+
   void _restart(Esp32Client? client) {
     _repo?.stop();
     _repo = null;
@@ -409,15 +443,51 @@ final localTelemetryProvider =
       return controller;
     });
 
+/// Latest cloud (Supabase) device-state snapshot fetched on demand via
+/// pull-to-refresh. The Realtime [deviceStateProvider] stream remains the
+/// primary cloud source; this holds a manual REST snapshot used as a
+/// fallback/comparison when the stream is quiet, errored, or stale.
+final refreshedCloudDeviceStateProvider = StateProvider<DeviceState?>(
+  (ref) => null,
+);
+
+/// Manual cloud-state refresh: one-shot `GET` of the device_state row via
+/// [DeviceStateRepository.getCurrentState]. Never throws — offline/timeout
+/// failures preserve the previously cached snapshot. When the Realtime
+/// [deviceStateProvider] stream has errored, a successful fetch also
+/// re-subscribes it via [WidgetRef.invalidate].
+Future<void> refreshCloudDeviceState(WidgetRef ref) async {
+  try {
+    final fresh = await ref
+        .read(deviceStateRepositoryProvider)
+        .getCurrentState()
+        .timeout(const Duration(seconds: 6));
+    if (fresh == null) return;
+    ref.read(refreshedCloudDeviceStateProvider.notifier).state = fresh;
+    if (ref.read(deviceStateProvider).hasError) {
+      ref.invalidate(deviceStateProvider);
+    }
+  } catch (_) {
+    // Offline, timeout, or Supabase error — keep cached cloud state.
+  }
+}
+
 /// Resolved dashboard state: fresh local telemetry wins; otherwise the latest
-/// cloud (Supabase) snapshot; otherwise the last-known local reading marked
-/// stale by its age; otherwise offline.
+/// cloud (Supabase) snapshot — the fresher of the Realtime stream value and
+/// the manually refreshed [refreshedCloudDeviceStateProvider] snapshot;
+/// otherwise the last-known local reading marked stale by its age; otherwise
+/// offline.
 final dashboardStateProvider = Provider<DeviceState>((ref) {
   final localAsync = ref.watch(localTelemetryProvider);
   final cloudAsync = ref.watch(deviceStateProvider);
+  final refreshedCloud = ref.watch(refreshedCloudDeviceStateProvider);
 
   final local = localAsync.valueOrNull;
-  final cloud = cloudAsync.valueOrNull;
+  var cloud = cloudAsync.valueOrNull;
+  if (refreshedCloud != null &&
+      (cloud == null || refreshedCloud.updatedAt.isAfter(cloud.updatedAt))) {
+    cloud = refreshedCloud;
+  }
   final now = DateTime.now();
 
   if (local != null && now.difference(local.updatedAt) < kLocalLiveWindow) {
@@ -725,6 +795,126 @@ class FeedScheduleController extends StateNotifier<FeedScheduleState> {
     }
   }
 
+  /// Pull-to-refresh entry point: reconcile with the ESP32's stored schedule
+  /// list over LAN. Unlike [syncToEsp32] (push-only, gated on LOCAL LIVE),
+  /// this attempts a LAN scan when no client exists and pulls the device
+  /// list whenever no local edits are pending — covering external schedule
+  /// changes made on the board or another device.
+  ///
+  /// Safety rules:
+  /// - pending local edits (`hasPendingSync`) are never overwritten — the
+  ///   local list is pushed instead of pulling;
+  /// - an empty device list never wipes local schedules (guards against a
+  ///   rebooted/cleared ESP32 NVS);
+  /// - every failure path preserves [state.schedules] and returns cleanly.
+  Future<void> refreshFromEsp32() async {
+    await _loaded;
+    if (!mounted) return;
+    if (_syncInFlight) return;
+
+    final repo = _ref.read(feedScheduleRepositoryProvider);
+
+    // Reload from disk when the in-memory list is empty so a pull reflects
+    // persisted state rather than the constructor-time snapshot.
+    if (state.schedules.isEmpty) {
+      final list = await repo.load();
+      final pending = await repo.hasPendingSync();
+      if (!mounted) return;
+      if (list.isNotEmpty || pending) {
+        state = state.copyWith(
+          schedules: list,
+          syncStatus: pending
+              ? FeedScheduleSyncStatus.pendingLanSync
+              : state.syncStatus,
+        );
+      }
+    }
+
+    var client = _ref.read(esp32ClientProvider);
+    if (client == null) {
+      // No endpoint configured/reachable — run a bounded discovery scan and
+      // re-check; scanNow() awaits any already-running scan.
+      await _ref.read(deviceDiscoveryControllerProvider.notifier).scanNow();
+      client = _ref.read(esp32ClientProvider);
+    }
+    if (client == null) {
+      final pending = await repo.hasPendingSync();
+      if (!mounted) return;
+      state = state.copyWith(
+        syncStatus: pending
+            ? FeedScheduleSyncStatus.pendingLanSync
+            : state.syncStatus,
+        syncError: 'ESP32 not reachable on LAN',
+      );
+      return;
+    }
+
+    _syncInFlight = true;
+    try {
+      if (await repo.hasPendingSync()) {
+        // Unsynced local edits win — push them rather than pulling over them.
+        await _push(client);
+        return;
+      }
+
+      state = state.copyWith(
+        syncStatus: FeedScheduleSyncStatus.syncing,
+        clearSyncError: true,
+      );
+      final result = await client.fetchSchedules();
+      if (!mounted) return;
+      if (result.schedules.isNotEmpty) {
+        await repo.saveSyncedSchedules(result.schedules);
+        if (!mounted) return;
+        state = state.copyWith(
+          schedules: result.schedules,
+          syncStatus: FeedScheduleSyncStatus.synced,
+          esp32TimeSynced: result.timeSynced,
+          esp32CurrentTime: result.currentTime,
+          clearSyncError: true,
+        );
+      } else {
+        // Empty device list — keep local schedules (rebooted/cleared NVS
+        // must not wipe the phone's copy) and just adopt clock context.
+        state = state.copyWith(
+          syncStatus: FeedScheduleSyncStatus.synced,
+          esp32TimeSynced: result.timeSynced,
+          esp32CurrentTime: result.currentTime,
+          clearSyncError: true,
+        );
+      }
+    } on Esp32Exception catch (e) {
+      if (!mounted) return;
+      final pending = await repo.hasPendingSync();
+      if (!mounted) return;
+      state = pending
+          ? state.copyWith(
+              syncStatus: FeedScheduleSyncStatus.pendingLanSync,
+              syncError: e.message,
+            )
+          : state.copyWith(
+              syncStatus: FeedScheduleSyncStatus.error,
+              syncError: e.message,
+            );
+    } catch (e) {
+      if (!mounted) return;
+      final pending = await repo.hasPendingSync();
+      if (!mounted) return;
+      state = pending
+          ? state.copyWith(
+              syncStatus: FeedScheduleSyncStatus.pendingLanSync,
+              syncError: '$e',
+            )
+          : state.copyWith(
+              syncStatus: FeedScheduleSyncStatus.error,
+              syncError: '$e',
+            );
+    } finally {
+      _syncInFlight = false;
+      unawaited(_drainPendingSync());
+    }
+  }
+
   /// Persist [next] locally, then push immediately when LOCAL LIVE is
   /// active — otherwise the pending-sync flag queues it for reconnect.
   Future<void> _applyLocalEdit(
@@ -942,19 +1132,23 @@ class DevicePairingController extends StateNotifier<DevicePairingState> {
       }
 
       // Step 4: persist identity + endpoint + token; publishes deviceId.
-      await _ref.read(esp32SettingsProvider.notifier).savePairedDevice(
-        deviceId: pair.deviceId,
-        deviceName: owned.name.isNotEmpty
-            ? owned.name
-            : 'CoopControl ESP32',
-        token: pair.token,
-        host: endpoint.host,
-        port: endpoint.port,
-      );
+      await _ref
+          .read(esp32SettingsProvider.notifier)
+          .savePairedDevice(
+            deviceId: pair.deviceId,
+            deviceName: owned.name.isNotEmpty
+                ? owned.name
+                : 'CoopControl ESP32',
+            token: pair.token,
+            host: endpoint.host,
+            port: endpoint.port,
+          );
 
       // Resume local telemetry and refresh bound discovery immediately.
       _ref.read(localTelemetryProvider.notifier).setActive(true);
-      unawaited(_ref.read(deviceDiscoveryControllerProvider.notifier).scanNow());
+      unawaited(
+        _ref.read(deviceDiscoveryControllerProvider.notifier).scanNow(),
+      );
 
       if (!_disposed) {
         state = state.copyWith(
