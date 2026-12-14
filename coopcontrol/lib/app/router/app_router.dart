@@ -3,11 +3,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/supabase/supabase_client.dart';
+import '../../app/theme/app_theme.dart';
+import '../../features/alerts/alerts_screen.dart';
 import '../../features/auth/auth_screen.dart';
 import '../../features/auth/register_screen.dart';
 import '../../features/home/home_screen.dart';
 import '../../features/schedules/schedules_screen.dart';
-import '../../features/alerts/alerts_screen.dart';
 
 /// App router configuration
 /// Uses go_router for navigation
@@ -99,7 +100,8 @@ class AppRouter {
   );
 }
 
-/// Main scaffold with bottom navigation
+/// Main scaffold with bottom navigation — reference pill-style nav:
+/// active tab = primary label + filled icon on a good-container pill.
 class _MainScaffold extends ConsumerWidget {
   final Widget child;
 
@@ -108,35 +110,117 @@ class _MainScaffold extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final location = GoRouterState.of(context).uri.path;
+    final selected = _getSelectedIndex(location);
+    final unread = ref.watch(unreadCountProvider).valueOrNull ?? 0;
 
     return Scaffold(
       body: child,
-      bottomNavigationBar: NavigationBar(
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.lunch_dining),
-            label: 'Home',
+      bottomNavigationBar: Container(
+        decoration: const BoxDecoration(
+          color: AppTheme.surface,
+          border: Border(top: BorderSide(color: AppTheme.outlineVariant)),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            _navItem(
+              context,
+              index: 0,
+              selected: selected,
+              icon: Icons.home,
+              label: 'Home',
+              onTap: () => context.go(AppRouter.home),
+            ),
+            _navItem(
+              context,
+              index: 1,
+              selected: selected,
+              icon: Icons.calendar_month,
+              label: 'Schedules',
+              onTap: () => context.go(AppRouter.schedules),
+            ),
+            _navItem(
+              context,
+              index: 2,
+              selected: selected,
+              icon: Icons.notifications,
+              label: 'Alerts',
+              badge: unread > 0,
+              onTap: () => context.go(AppRouter.alerts),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _navItem(
+    BuildContext context, {
+    required int index,
+    required int selected,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool badge = false,
+  }) {
+    final active = selected == index;
+    final color = active ? AppTheme.primary : AppTheme.onSurfaceVariant;
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: active
+                          ? AppTheme.statusGoodContainer
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                    ),
+                    child: Icon(
+                      icon,
+                      size: 20,
+                      color: color,
+                    ),
+                  ),
+                  if (badge)
+                    Positioned(
+                      top: 0,
+                      right: 8,
+                      child: Container(
+                        width: 8,
+                        height: 8,
+                        decoration: const BoxDecoration(
+                          color: AppTheme.error,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  color: color,
+                ),
+              ),
+            ],
           ),
-          const NavigationDestination(
-            icon: Icon(Icons.schedule),
-            label: 'Schedule',
-          ),
-          NavigationDestination(icon: _AlertsIcon(), label: 'Alerts'),
-        ],
-        selectedIndex: _getSelectedIndex(location),
-        onDestinationSelected: (index) {
-          switch (index) {
-            case 0:
-              context.go(AppRouter.home);
-              break;
-            case 1:
-              context.go(AppRouter.schedules);
-              break;
-            case 2:
-              context.go(AppRouter.alerts);
-              break;
-          }
-        },
+        ),
       ),
     );
   }
@@ -146,14 +230,5 @@ class _MainScaffold extends ConsumerWidget {
     if (location.startsWith(AppRouter.schedules)) return 1;
     if (location.startsWith(AppRouter.alerts)) return 2;
     return 0;
-  }
-}
-
-class _AlertsIcon extends ConsumerWidget {
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // For now, just show the icon without badge
-    // In a real implementation, you'd watch the unread count provider
-    return const Icon(Icons.notifications);
   }
 }

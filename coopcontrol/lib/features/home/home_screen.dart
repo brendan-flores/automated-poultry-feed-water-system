@@ -19,7 +19,7 @@ import 'dashboard_controller.dart';
 import 'dashboard_widgets.dart';
 import '../auth/auth_screen.dart';
 import '../schedules/schedules_summary_card.dart';
-import 'water_tray_card.dart';
+import 'water_section_card.dart';
 
 final commandRepositoryProvider = Provider<CommandRepository>((ref) {
   final supabase = SupabaseClient.client;
@@ -56,6 +56,7 @@ class HomeScreen extends ConsumerStatefulWidget {
 class _HomeScreenState extends ConsumerState<HomeScreen>
     with WidgetsBindingObserver {
   bool _appActive = true;
+  int _tabIndex = 0;
 
   @override
   void initState() {
@@ -109,187 +110,431 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         SupabaseClient.isInitialized && (pairedId == null || pairedId.isEmpty);
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'CoopControl',
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w500,
-                letterSpacing: 1.0,
-              ),
-            ),
-            Text(
-              'Home',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w400),
-            ),
-          ],
-        ),
-        leading: Container(
-          margin: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: AppTheme.primaryContainer,
-            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-          ),
-          child: const Icon(Icons.eco, color: AppTheme.onPrimary),
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'ESP32 Connection',
-            icon: const Icon(Icons.settings_ethernet),
-            onPressed: () => _showEsp32Settings(context),
-          ),
-          PopupMenuButton<String>(
-            tooltip: 'Account',
-            onSelected: (value) async {
-              if (value == 'logout') {
-                final supabase = SupabaseClient.client;
-                if (supabase != null) {
-                  await supabase.client.auth.signOut();
-                }
-                ref.read(currentUserProfileProvider.notifier).state = null;
-                if (context.mounted) {
-                  context.go(AppRouter.auth);
-                }
-              }
-            },
-            itemBuilder: (context) {
-              final profile = ref.read(currentUserProfileProvider);
-              final name = (profile?['full_name'] as String?)?.trim();
-              final email = (profile?['email'] as String?)?.trim();
-              return [
-                if (name != null && name.isNotEmpty)
-                  PopupMenuItem<String>(
-                    enabled: false,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
+      body: SafeArea(
+        child: unpaired
+            ? const _UnpairedGate()
+            : Column(
+                children: [
+                  _buildHeader(context, ref, state),
+                  Expanded(
+                    child: IndexedStack(
+                      index: _tabIndex,
                       children: [
-                        Text(
-                          name,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            color: AppTheme.onSurface,
-                          ),
-                        ),
-                        if (email != null && email.isNotEmpty)
-                          Text(
-                            email,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: AppTheme.onSurfaceVariant,
-                            ),
-                          ),
+                        _dashboardPanel(context, ref, state, localCtrl),
+                        _diagnosticsPanel(context, ref, state, localCtrl),
                       ],
                     ),
                   ),
-                const PopupMenuItem<String>(
-                  value: 'logout',
-                  child: Row(
-                    children: [
-                      Icon(Icons.logout, size: 18, color: AppTheme.error),
-                      SizedBox(width: 8),
-                      Text('Log Out', style: TextStyle(color: AppTheme.error)),
-                    ],
-                  ),
-                ),
-              ];
-            },
-            child: Container(
-              margin: const EdgeInsets.all(8),
-              padding: const EdgeInsets.all(8),
-              decoration: const BoxDecoration(
-                color: AppTheme.primary,
-                shape: BoxShape.circle,
+                ],
               ),
-              child: const Icon(
-                Icons.person,
-                color: AppTheme.onPrimary,
-                size: 18,
-              ),
-            ),
-          ),
-        ],
       ),
-      body: unpaired
-          ? const _UnpairedGate()
-          : _buildContent(context, ref, state, localCtrl),
     );
   }
 
-  Widget _buildContent(
+  // ------------------------------------------------------------------
+  // Header: app bar + device strip + Dashboard/Diagnostics switcher
+  // ------------------------------------------------------------------
+
+  Widget _buildHeader(
     BuildContext context,
     WidgetRef ref,
     DeviceState state,
-    LocalTelemetryController localCtrl,
   ) {
     final now = DateTime.now();
     final age = now.difference(state.updatedAt);
     final isLiveLocal =
         state.source == TelemetrySource.local && age < kLocalLiveWindow;
 
+    final (chipLabel, chipTone, chipIcon) = switch (state.source) {
+      TelemetrySource.local when isLiveLocal => (
+        'LOCAL LIVE',
+        AppChipTone.good,
+        Icons.wifi,
+      ),
+      TelemetrySource.local => ('LOCAL (STALE)', AppChipTone.warning, Icons.wifi_off),
+      TelemetrySource.cloud => ('CLOUD', AppChipTone.cloud, Icons.cloud),
+      TelemetrySource.none => ('OFFLINE', AppChipTone.critical, Icons.wifi_off),
+    };
+
+    return Container(
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        border: Border(bottom: BorderSide(color: AppTheme.outlineVariant)),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: AppTheme.primary,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+                ),
+                child: const Icon(
+                  Icons.agriculture,
+                  color: AppTheme.onPrimary,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: AppTheme.spaceSm),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'CoopControl',
+                      style: TextStyle(
+                        fontSize: 18,
+                        height: 24 / 18,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.onSurface,
+                      ),
+                    ),
+                    Text(
+                      'Last update: ${_formatClock(state.updatedAt)} '
+                      '(${_formatAge(age)} ago)',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        height: 16 / 12,
+                        color: AppTheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'ESP32 Connection',
+                icon: const Icon(Icons.settings_ethernet, size: 22),
+                color: AppTheme.onSurfaceVariant,
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _showEsp32Settings(context),
+              ),
+              _buildAccountMenu(ref),
+              const SizedBox(width: 4),
+              AppChip(label: chipLabel, tone: chipTone, icon: chipIcon),
+            ],
+          ),
+          const SizedBox(height: AppTheme.spaceMd),
+          _buildDeviceStrip(context, ref, state),
+          const SizedBox(height: AppTheme.spaceMd),
+          _buildTabSwitcher(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAccountMenu(WidgetRef ref) {
+    return PopupMenuButton<String>(
+      tooltip: 'Account',
+      onSelected: (value) async {
+        if (value == 'logout') {
+          final supabase = SupabaseClient.client;
+          if (supabase != null) {
+            await supabase.client.auth.signOut();
+          }
+          ref.read(currentUserProfileProvider.notifier).state = null;
+          if (mounted) {
+            context.go(AppRouter.auth);
+          }
+        }
+      },
+      itemBuilder: (context) {
+        final profile = ref.read(currentUserProfileProvider);
+        final name = (profile?['full_name'] as String?)?.trim();
+        final email = (profile?['email'] as String?)?.trim();
+        return [
+          if (name != null && name.isNotEmpty)
+            PopupMenuItem<String>(
+              enabled: false,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    name,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.onSurface,
+                    ),
+                  ),
+                  if (email != null && email.isNotEmpty)
+                    Text(
+                      email,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppTheme.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          const PopupMenuItem<String>(
+            value: 'logout',
+            child: Row(
+              children: [
+                Icon(Icons.logout, size: 18, color: AppTheme.error),
+                SizedBox(width: 8),
+                Text('Log Out', style: TextStyle(color: AppTheme.error)),
+              ],
+            ),
+          ),
+        ];
+      },
+      child: Container(
+        margin: const EdgeInsets.all(8),
+        padding: const EdgeInsets.all(8),
+        decoration: const BoxDecoration(
+          color: AppTheme.primary,
+          shape: BoxShape.circle,
+        ),
+        child: const Icon(
+          Icons.person,
+          color: AppTheme.onPrimary,
+          size: 18,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDeviceStrip(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceState state,
+  ) {
+    final settings = ref.watch(esp32SettingsProvider);
+    final host = state.esp32Host ?? settings?.host ?? '—';
+    final port = state.esp32Port ?? settings?.port ?? 80;
+    final wifiText = state.source == TelemetrySource.cloud
+        ? 'unknown (cloud)'
+        : state.wifiRssi != null
+        ? 'Wi-Fi ${state.wifiRssi} dBm'
+        : state.wifiConnected
+        ? 'Wi-Fi connected'
+        : 'Wi-Fi disconnected';
+    final firmware = state.firmware ?? '—';
+    final uptime = state.uptimeMs != null
+        ? _formatDuration(state.uptimeMs!)
+        : '—';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppTheme.spaceMd),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+        border: Border.all(color: AppTheme.outlineVariant),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              _stripItem(Icons.lan, '$host:$port'),
+              const Spacer(),
+              _stripItem(
+                Icons.signal_wifi_4_bar,
+                wifiText,
+                iconColor: AppTheme.primary,
+              ),
+            ],
+          ),
+          const SizedBox(height: AppTheme.spaceSm),
+          Row(
+            children: [
+              _stripItem(Icons.memory, firmware),
+              const Spacer(),
+              _stripItem(Icons.schedule, uptime),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _stripItem(IconData icon, String text, {Color? iconColor}) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 16, color: iconColor ?? AppTheme.onSurfaceVariant),
+        const SizedBox(width: 4),
+        Flexible(
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: AppTheme.onSurface,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTabSwitcher() {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+        border: Border.all(color: AppTheme.outlineVariant),
+      ),
+      child: Row(
+        children: [
+          _tabButton(0, 'Dashboard', Icons.dashboard),
+          _tabButton(1, 'Diagnostics', Icons.terminal),
+        ],
+      ),
+    );
+  }
+
+  Widget _tabButton(int index, String label, IconData icon) {
+    final selected = _tabIndex == index;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() => _tabIndex = index),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 100),
+          height: 40,
+          decoration: BoxDecoration(
+            color: selected ? AppTheme.primary : Colors.transparent,
+            borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 18,
+                color: selected
+                    ? AppTheme.onPrimary
+                    : AppTheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: selected
+                      ? AppTheme.onPrimary
+                      : AppTheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Dashboard panel (reference "panel-dashboard")
+  // ------------------------------------------------------------------
+
+  Widget _dashboardPanel(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceState state,
+    LocalTelemetryController localCtrl,
+  ) {
+    final pumpOn = state.pumpOutput == true;
+    final schedState = ref.watch(feedScheduleControllerProvider);
+    final schedCount = schedState.schedules.length;
+
     return RefreshIndicator(
       onRefresh: () => _refreshDashboard(localCtrl),
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(
-          AppTheme.spaceMd,
-          AppTheme.spaceMd,
-          AppTheme.spaceMd,
-          AppTheme.spaceXl,
-        ),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Device telemetry source and ESP32 connection details.
-            _buildConnectionCard(
-              context,
-              ref,
-              state,
-              isLiveLocal,
-              age,
-              localCtrl,
-            ),
-
             if (state.hasSafetyInterlocks || state.faults.isNotEmpty) ...[
-              const SizedBox(height: AppTheme.spaceMd),
               _buildSafetyBanner(context, state),
+              const SizedBox(height: 20),
             ],
 
-            const SizedBox(height: AppTheme.spaceLg),
+            // SECTION: FEED — hopper first, then bowl (reference order)
             const DashboardSectionHeader(
               title: 'Feed',
-              subtitle: 'Bowl, hopper and auger telemetry',
+              subtitle: 'Hopper & Bowl',
             ),
-            const SizedBox(height: AppTheme.spaceMd),
-            _buildScaleCard(context, state),
-            const SizedBox(height: AppTheme.spaceMd),
+            const SizedBox(height: 12),
             _buildHopperCard(context, state),
-            const SizedBox(height: AppTheme.spaceMd),
-            _buildAugerCard(context, state),
+            const SizedBox(height: 12),
+            _buildScaleCard(context, state),
 
-            const SizedBox(height: AppTheme.spaceLg),
-            const DashboardSectionHeader(
+            const SizedBox(height: 20),
+
+            // SECTION: WATER — reservoir + tray in one card; pump chip in header
+            DashboardSectionHeader(
               title: 'Water',
-              subtitle: 'Reservoir, tray and pump telemetry',
+              trailing: AppChip(
+                label: 'Pump: ${pumpOn ? 'On' : 'Idle'}',
+                tone: AppChipTone.neutral,
+                icon: Icons.water_drop,
+              ),
             ),
-            const SizedBox(height: AppTheme.spaceMd),
-            _buildReservoirCard(context, state),
-            const SizedBox(height: AppTheme.spaceMd),
-            WaterTrayCard(state: state),
-            const SizedBox(height: AppTheme.spaceMd),
-            _buildPumpCard(context, state),
+            const SizedBox(height: 12),
+            WaterSectionCard(state: state),
 
-            const SizedBox(height: AppTheme.spaceLg),
+            const SizedBox(height: 20),
 
-            // H. Onboard feeding schedules (ESP32 NVS + LAN sync)
-            _buildSchedulesCard(context, ref),
-            const SizedBox(height: AppTheme.spaceLg),
+            // SECTION: FEEDING SCHEDULES
+            DashboardSectionHeader(
+              title: 'Feeding Schedules',
+              trailing: AppChip(
+                label: '$schedCount ${schedCount == 1 ? 'schedule' : 'schedules'}',
+              ),
+            ),
+            const SizedBox(height: 12),
+            SchedulesSummaryCard(
+              state: schedState,
+              onTap: () => context.push(AppRouter.schedules),
+            ),
 
-            // Action buttons (Feed Now / Emergency Stop / Reset / Tare)
+            const SizedBox(height: 20),
+
+            // SECTION: MANUAL CONTROLS
             _buildActionButtons(context, ref, state),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Diagnostics panel (reference "panel-diagnostics")
+  // ------------------------------------------------------------------
+
+  Widget _diagnosticsPanel(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceState state,
+    LocalTelemetryController localCtrl,
+  ) {
+    return RefreshIndicator(
+      onRefresh: () => _refreshDashboard(localCtrl),
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const DashboardSectionHeader(
+              title: 'ESP32 Hardware Diagnostics',
+            ),
+            const SizedBox(height: 12),
+            _buildConnectionCard(context, ref, state, localCtrl),
+            const SizedBox(height: 12),
+            _buildPumpCard(context, state),
+            const SizedBox(height: 12),
+            _buildAugerCard(context, state),
           ],
         ),
       ),
@@ -317,10 +562,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     BuildContext context,
     WidgetRef ref,
     DeviceState state,
-    bool isLiveLocal,
-    Duration age,
     LocalTelemetryController localCtrl,
   ) {
+    final now = DateTime.now();
+    final age = now.difference(state.updatedAt);
+    final isLiveLocal =
+        state.source == TelemetrySource.local && age < kLocalLiveWindow;
     final settings = ref.watch(esp32SettingsProvider);
     final discovery = ref.watch(deviceDiscoveryControllerProvider);
     final autoDiscovery = settings?.autoDiscovery ?? true;
@@ -336,17 +583,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       TelemetrySource.cloud => 'CLOUD',
       TelemetrySource.none => 'OFFLINE',
     };
-    final sourceColor = switch (state.source) {
-      TelemetrySource.local when isLiveLocal => AppTheme.primary,
-      TelemetrySource.local => AppTheme.secondary,
-      TelemetrySource.cloud => AppTheme.secondary,
-      TelemetrySource.none => AppTheme.outline,
-    };
-    final sourceIcon = switch (state.source) {
-      TelemetrySource.local when isLiveLocal => Icons.wifi,
-      TelemetrySource.local => Icons.wifi_off,
-      TelemetrySource.cloud => Icons.cloud,
-      TelemetrySource.none => Icons.wifi_off,
+    final (chipTone, chipIcon) = switch (state.source) {
+      TelemetrySource.local when isLiveLocal => (
+        AppChipTone.good,
+        Icons.wifi,
+      ),
+      TelemetrySource.local => (AppChipTone.warning, Icons.wifi_off),
+      TelemetrySource.cloud => (AppChipTone.cloud, Icons.cloud),
+      TelemetrySource.none => (AppChipTone.critical, Icons.wifi_off),
     };
     final endpoint = searching
         ? 'Searching for ESP32…'
@@ -408,11 +652,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                 ),
               ),
               const SizedBox(width: AppTheme.spaceSm),
-              DashboardStatusChip(
-                label: sourceLabel,
-                color: sourceColor,
-                icon: sourceIcon,
-              ),
+              AppChip(label: sourceLabel, tone: chipTone, icon: chipIcon),
             ],
           ),
           const SizedBox(height: 2),
@@ -516,11 +756,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       icon: Icons.grain,
       title: 'Feed Hopper',
       subtitle: 'HC-SR04 Ultrasonic',
-      statusChip: _statusChip(
-        pct == null ? 'NO DATA' : '${pct.clamp(0, 100).round()}%',
-        pct == null ? AppTheme.outline : AppTheme.primary,
-        icon: pct == null ? Icons.help_outline : Icons.percent,
-      ),
+      statusChip: pct == null
+          ? const AppChip(
+              label: 'NO DATA',
+              tone: AppChipTone.neutral,
+              icon: Icons.help_outline,
+            )
+          : AppChip(
+              label: '${pct.clamp(0, 100).round()}%',
+              tone: AppChipTone.good,
+              icon: Icons.check_circle,
+            ),
       metrics: [
         DashboardMetric(
           label: 'Distance',
@@ -565,52 +811,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 
   // ------------------------------------------------------------------
-  // D. Main reservoir (single float, P25)
-  // ------------------------------------------------------------------
-
-  Widget _buildReservoirCard(BuildContext context, DeviceState state) {
-    final rs = state.reservoirState;
-    final label = rs.readableLabel;
-    final color = switch (rs) {
-      ReservoirState.waterAvailable => AppTheme.primary,
-      ReservoirState.reservoirEmpty => AppTheme.error,
-      ReservoirState.unknown => AppTheme.outline,
-    };
-    return DashboardSensorCard(
-      icon: Icons.water_drop,
-      title: 'Main Reservoir',
-      subtitle: 'Float Switch P${state.reservoirPin ?? 25}',
-      statusChip: _statusChip(
-        label,
-        color,
-        icon: rs == ReservoirState.waterAvailable
-            ? Icons.check_circle
-            : rs == ReservoirState.reservoirEmpty
-            ? Icons.error_outline
-            : Icons.help_outline,
-      ),
-      metrics: [
-        DashboardMetric(label: 'State', value: label, emphasized: true),
-        DashboardMetric(
-          label: 'Raw GPIO',
-          value: '${state.reservoirRaw ?? '—'}',
-        ),
-        DashboardMetric(
-          label: 'Debounced',
-          value: '${state.reservoirDebounced ?? '—'}',
-        ),
-      ],
-      footer: const [
-        Text(
-          'Main reservoir safety interlock — empty locks out the pump',
-          style: TextStyle(fontSize: 11, color: AppTheme.onSurfaceVariant),
-        ),
-      ],
-    );
-  }
-
-  // ------------------------------------------------------------------
-  // E. Water pump (display + manual refill control)
+  // E. Water pump (display + manual refill control) — Diagnostics panel
   // ------------------------------------------------------------------
 
   Widget _buildPumpCard(BuildContext context, DeviceState state) {
@@ -711,18 +912,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 
   // ------------------------------------------------------------------
-  // H. Feeding schedules summary (ESP32 onboard scheduler)
-  // ------------------------------------------------------------------
-
-  Widget _buildSchedulesCard(BuildContext context, WidgetRef ref) {
-    final schedState = ref.watch(feedScheduleControllerProvider);
-    return SchedulesSummaryCard(
-      state: schedState,
-      onTap: () => context.push(AppRouter.schedules),
-    );
-  }
-
-  // ------------------------------------------------------------------
   // G. Safety banner
   // ------------------------------------------------------------------
 
@@ -731,7 +920,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     final faults = state.faults;
 
     return Container(
-      margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
       padding: const EdgeInsets.all(AppTheme.spaceMd),
       decoration: BoxDecoration(
         color: AppTheme.errorContainer,
@@ -871,35 +1059,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       children: [
         const DashboardSectionHeader(
           title: 'Manual Controls',
-          subtitle: 'ESP32 confirms each action',
+          subtitle: 'Confirmation required',
         ),
         const SizedBox(height: AppTheme.spaceMd),
         SizedBox(
           width: double.infinity,
-          child: ElevatedButton(
+          child: ElevatedButton.icon(
             onPressed: canFeed
                 ? () => _showFeedConfirmation(context, ref)
                 : null,
+            icon: const Icon(Icons.agriculture, size: 20),
+            label: const Text('Feed Now'),
             style: ElevatedButton.styleFrom(
               backgroundColor: AppTheme.primary,
               foregroundColor: AppTheme.onPrimary,
               disabledBackgroundColor: AppTheme.surfaceContainerHigh,
               disabledForegroundColor: AppTheme.onSurfaceVariant,
               elevation: 0,
-              minimumSize: const Size(0, 52),
+              minimumSize: const Size(0, 50),
               padding: const EdgeInsets.symmetric(
-                horizontal: AppTheme.spaceLg,
+                horizontal: AppTheme.spaceXl,
                 vertical: AppTheme.spaceMd,
               ),
+              textStyle: const TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
               shape: const StadiumBorder(),
-            ),
-            child: const Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(Icons.set_meal, size: 20),
-                SizedBox(width: 8),
-                Text('Feed Now'),
-              ],
             ),
           ),
         ),
@@ -910,7 +1096,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               child: _secondaryActionButton(
                 icon: Icons.water_drop,
                 label: 'Refill Water',
-                color: AppTheme.secondary,
                 onPressed: canRefill
                     ? () => _sendCommand(context, ref, CommandType.refillWater)
                     : null,
@@ -919,7 +1104,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             const SizedBox(width: AppTheme.spaceMd),
             Expanded(
               child: _secondaryActionButton(
-                icon: Icons.scale,
+                icon: Icons.straighten,
                 label: 'Tare Scale',
                 onPressed: () =>
                     _sendCommand(context, ref, CommandType.tareScale),
@@ -932,7 +1117,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           children: [
             Expanded(
               child: _secondaryActionButton(
-                icon: Icons.refresh,
+                icon: Icons.restart_alt,
                 label: 'Reset Faults',
                 onPressed: () =>
                     _sendCommand(context, ref, CommandType.resetFaults),
@@ -941,7 +1126,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             const SizedBox(width: AppTheme.spaceMd),
             Expanded(
               child: _destructiveActionButton(
-                icon: Icons.power,
+                icon: Icons.warning_amber,
                 label: 'Emergency Stop',
                 onPressed: () =>
                     _sendCommand(context, ref, CommandType.emergencyStop),
@@ -963,16 +1148,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     required IconData icon,
     required String label,
     required VoidCallback? onPressed,
-    Color color = AppTheme.primary,
   }) {
     return OutlinedButton(
       onPressed: onPressed,
       style: OutlinedButton.styleFrom(
-        foregroundColor: color,
+        foregroundColor: AppTheme.onSurface,
         disabledForegroundColor: AppTheme.onSurfaceVariant,
-        side: BorderSide(color: color.withValues(alpha: 0.45)),
+        backgroundColor: AppTheme.surface,
+        side: const BorderSide(color: AppTheme.outlineStrong),
         minimumSize: const Size(0, 48),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
         shape: const StadiumBorder(),
       ),
       child: FittedBox(
@@ -980,7 +1166,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 18),
+            Icon(icon, size: 18, color: AppTheme.primary),
             const SizedBox(width: 4),
             Text(label, softWrap: false),
           ],
@@ -999,9 +1185,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       style: ElevatedButton.styleFrom(
         backgroundColor: AppTheme.error,
         foregroundColor: AppTheme.onError,
+        disabledBackgroundColor: AppTheme.surfaceContainerHigh,
+        disabledForegroundColor: AppTheme.onSurfaceVariant,
         elevation: 0,
         minimumSize: const Size(0, 48),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
         shape: const StadiumBorder(),
       ),
       child: FittedBox(
@@ -1169,7 +1358,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   // ------------------------------------------------------------------
 
   Widget _statusChip(String label, Color color, {IconData? icon}) {
-    return DashboardStatusChip(label: label, color: color, icon: icon);
+    return AppChip(
+      label: label,
+      tone: AppChipTone.neutral,
+      color: color,
+      icon: icon,
+    );
   }
 
   String _boolLabel(bool? v) => v == null ? 'unknown' : (v ? 'yes' : 'no');
@@ -1185,8 +1379,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     return '${d.inHours}h ${d.inMinutes % 60}m';
   }
 
+  String _formatClock(DateTime dt) {
+    final h = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '$h:$mm ${dt.hour < 12 ? 'AM' : 'PM'}';
+  }
+
   String _formatDuration(int ms) {
     final d = Duration(milliseconds: ms);
+    if (d.inDays > 0) {
+      return '${d.inDays}d ${d.inHours % 24}h ${d.inMinutes % 60}m';
+    }
     if (d.inHours > 0) return '${d.inHours}h ${d.inMinutes % 60}m';
     if (d.inMinutes > 0) return '${d.inMinutes}m ${d.inSeconds % 60}s';
     return '${d.inSeconds}s';
@@ -1844,123 +2047,99 @@ class _FeedConfirmationSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       margin: const EdgeInsets.only(top: 100),
-      decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusXl),
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(AppTheme.radiusXl),
+        ),
       ),
-      padding: const EdgeInsets.all(AppTheme.spaceLg),
+      padding: const EdgeInsets.all(AppTheme.spaceXl),
       child: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 48,
-            height: 6,
-            margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+          Center(
+            child: Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: AppTheme.outlineStrong,
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
           ),
+          const SizedBox(height: AppTheme.spaceMd),
           Row(
             children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: AppTheme.primaryFixed,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-                ),
-                child: const Icon(
-                  Icons.lunch_dining,
-                  color: AppTheme.onPrimaryFixed,
-                  size: 28,
-                ),
+              const Icon(
+                Icons.warning_amber,
+                color: AppTheme.primary,
+                size: 24,
               ),
-              const SizedBox(width: AppTheme.spaceMd),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Dispense Feed Now?',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w400,
-                        color: AppTheme.onSurface,
-                      ),
-                    ),
-                    Text(
-                      'Will activate the auger motor',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppTheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
+              const SizedBox(width: AppTheme.spaceSm),
+              const Expanded(
+                child: Text(
+                  'Dispense Feed Now?',
+                  style: TextStyle(
+                    fontSize: 18,
+                    height: 24 / 18,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.onSurface,
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: AppTheme.spaceMd),
-          Container(
-            padding: const EdgeInsets.all(AppTheme.spaceMd),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'Target Batch:',
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: AppTheme.onSurfaceVariant,
-                  ),
-                ),
-                Text(
-                  '250 g',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: AppTheme.primary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: AppTheme.spaceMd),
-          SizedBox(
-            width: double.infinity,
-            height: 52,
-            child: ElevatedButton(
-              onPressed: onConfirm,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primaryContainer,
-                foregroundColor: AppTheme.onPrimary,
-              ),
-              child: const Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.check_circle, size: 20),
-                  SizedBox(width: 8),
-                  Text('Confirm Dispense'),
-                ],
-              ),
-            ),
-          ),
           const SizedBox(height: AppTheme.spaceSm),
-          SizedBox(
-            width: double.infinity,
-            height: 48,
-            child: TextButton(
-              onPressed: () => Navigator.pop(context),
-              style: TextButton.styleFrom(
-                backgroundColor: AppTheme.surfaceContainer,
-                foregroundColor: AppTheme.onSurface,
-              ),
-              child: const Text('Cancel'),
+          const Text(
+            'This will activate the feed auger immediately and dispense a '
+            'portion into the feed bowl. The ESP32 re-checks E-stop, faults, '
+            'and hopper state before running.',
+            style: TextStyle(
+              fontSize: 14,
+              height: 20 / 14,
+              color: AppTheme.onSurfaceVariant,
             ),
+          ),
+          const SizedBox(height: AppTheme.spaceXl),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: () => Navigator.pop(context),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTheme.onSurface,
+                    backgroundColor: AppTheme.surface,
+                    side: const BorderSide(color: AppTheme.outlineStrong),
+                    minimumSize: const Size(0, 48),
+                    textStyle: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    shape: const StadiumBorder(),
+                  ),
+                  child: const Text('Cancel'),
+                ),
+              ),
+              const SizedBox(width: AppTheme.spaceMd),
+              Expanded(
+                child: ElevatedButton(
+                  onPressed: onConfirm,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primary,
+                    foregroundColor: AppTheme.onPrimary,
+                    elevation: 0,
+                    minimumSize: const Size(0, 48),
+                    textStyle: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    shape: const StadiumBorder(),
+                  ),
+                  child: const Text('Confirm'),
+                ),
+              ),
+            ],
           ),
         ],
       ),

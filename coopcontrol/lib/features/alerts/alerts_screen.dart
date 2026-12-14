@@ -11,6 +11,7 @@ import '../../data/repositories/supabase/supabase_alert_repository.dart';
 import '../../data/models/device_state.dart';
 import '../../data/models/feed_schedule.dart';
 import '../home/dashboard_controller.dart';
+import '../home/dashboard_widgets.dart';
 
 // Providers
 final alertRepositoryProvider = Provider<AlertRepository>((ref) {
@@ -52,7 +53,8 @@ class AlertsScreen extends ConsumerStatefulWidget {
 }
 
 class _AlertsScreenState extends ConsumerState<AlertsScreen> {
-  String _filter = 'active';
+  /// Filter values: all | unread | critical | warning
+  String _filter = 'all';
 
   /// Last alert list seen from the Realtime stream or a successful manual
   /// refresh — keeps alerts visible if the stream disconnects or a pull
@@ -71,57 +73,123 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
       next.whenData((alerts) => _cachedAlerts = alerts);
     });
     final visibleAlerts = _cachedAlerts ?? alertsAsync.valueOrNull;
+    final unread = unreadCountAsync.valueOrNull ?? 0;
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      body: SafeArea(
+        child: Column(
           children: [
-            Text(
-              'CoopControl',
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w500,
-                letterSpacing: 1.0,
+            _buildHeader(unread),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: _handleRefresh,
+                child: _buildRefreshableBody(
+                  context,
+                  ref,
+                  alertsAsync,
+                  visibleAlerts,
+                  unreadCountAsync,
+                ),
               ),
-            ),
-            Text(
-              'Alerts',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w400),
             ),
           ],
         ),
-        leading: Container(
-          margin: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: AppTheme.primaryContainer,
-            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Header: title + unread chip + mark-all-read + filter pills
+  // ------------------------------------------------------------------
+
+  Widget _buildHeader(int unread) {
+    return Container(
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        border: Border(bottom: BorderSide(color: AppTheme.outlineVariant)),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Alerts',
+                  style: TextStyle(
+                    fontSize: 22,
+                    height: 28 / 22,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.onSurface,
+                  ),
+                ),
+              ),
+              if (unread > 0)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: AppChip(
+                    label: '$unread unread',
+                    tone: AppChipTone.critical,
+                  ),
+                ),
+              TextButton(
+                onPressed: () {
+                  ref.read(alertRepositoryProvider).markAllAsRead();
+                },
+                style: TextButton.styleFrom(
+                  foregroundColor: AppTheme.primary,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 36),
+                  textStyle: const TextStyle(
+                    fontSize: 12,
+                    height: 16 / 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                child: const Text('Mark all read'),
+              ),
+            ],
           ),
-          child: const Icon(Icons.eco, color: AppTheme.onPrimary),
-        ),
-        actions: [
-          Container(
-            margin: const EdgeInsets.all(8),
-            decoration: const BoxDecoration(
-              color: AppTheme.primary,
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.person,
-              color: AppTheme.onPrimary,
-              size: 18,
-            ),
+          const SizedBox(height: AppTheme.spaceSm),
+          Row(
+            children: [
+              _filterPill('All', 'all'),
+              const SizedBox(width: 8),
+              _filterPill('Unread', 'unread'),
+              const SizedBox(width: 8),
+              _filterPill('Critical', 'critical'),
+              const SizedBox(width: 8),
+              _filterPill('Warnings', 'warning'),
+            ],
           ),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _handleRefresh,
-        child: _buildRefreshableBody(
-          context,
-          ref,
-          alertsAsync,
-          visibleAlerts,
-          unreadCountAsync,
+    );
+  }
+
+  Widget _filterPill(String label, String value) {
+    final selected = _filter == value;
+    return GestureDetector(
+      onTap: () => setState(() => _filter = value),
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? AppTheme.primary : AppTheme.surface,
+          borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+          border: Border.all(
+            color: selected ? AppTheme.primary : AppTheme.outlineStrong,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            height: 16 / 12,
+            fontWeight: FontWeight.w600,
+            color: selected ? AppTheme.onPrimary : AppTheme.onSurface,
+          ),
         ),
       ),
     );
@@ -184,382 +252,53 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
     AsyncValue<int> unreadCountAsync,
   ) {
     final filteredAlerts = _filterAlerts(alerts);
-    final hasCritical = filteredAlerts.any(
-      (a) => a.severity == AlertSeverity.critical,
-    );
 
     return SingleChildScrollView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.all(AppTheme.spaceMd),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Header
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Telemetric Status',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: 1.0,
-                      color: AppTheme.onSurfaceVariant,
-                    ),
-                  ),
-                  Text(
-                    'Alerts',
-                    style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w400,
-                      color: AppTheme.onSurface,
-                    ),
-                  ),
-                ],
-              ),
-              Container(
-                height: 40,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: AppTheme.spaceMd,
-                ),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                ),
-                child: TextButton.icon(
-                  onPressed: () {
-                    ref.read(alertRepositoryProvider).markAllAsRead();
-                  },
-                  icon: const Icon(Icons.done_all, size: 18),
-                  label: const Text('Clear Info'),
-                  style: TextButton.styleFrom(
-                    foregroundColor: AppTheme.onSurface,
-                  ),
-                ),
-              ),
-            ],
-          ),
-
-          const SizedBox(height: AppTheme.spaceLg),
-
-          // Filter tabs
-          Container(
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceContainer,
-              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _buildFilterTab(
-                    'Active',
-                    'active',
-                    _filter,
-                    () => setState(() => _filter = 'active'),
-                  ),
-                ),
-                Expanded(
-                  child: _buildFilterTab(
-                    'History',
-                    'history',
-                    _filter,
-                    () => setState(() => _filter = 'history'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: AppTheme.spaceLg),
-
-          // Critical banner
-          if (hasCritical && _filter == 'active')
-            Container(
-              margin: const EdgeInsets.only(bottom: AppTheme.spaceLg),
-              padding: const EdgeInsets.all(AppTheme.spaceMd),
-              decoration: BoxDecoration(
-                color: AppTheme.errorContainer,
-                borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: AppTheme.error,
-                      borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                    ),
-                    child: const Icon(
-                      Icons.priority_high,
-                      color: AppTheme.onError,
-                      size: 18,
-                    ),
-                  ),
-                  const SizedBox(width: AppTheme.spaceSm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              'Action Needed',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 1.0,
-                                color: AppTheme.error,
-                              ),
-                            ),
-                            Text(
-                              'Coop East #02',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: AppTheme.onErrorContainer.withValues(
-                                  alpha: 0.7,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Water safety interlock active. Pump disabled until refilled.',
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: AppTheme.onErrorContainer,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-          // Alert cards
-          if (filteredAlerts.isEmpty)
-            _buildEmptyState(context)
-          else
-            ...filteredAlerts.map(
-              (alert) => _buildAlertCard(context, ref, alert),
-            ),
-        ],
-      ),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+      child: filteredAlerts.isEmpty
+          ? _buildEmptyState(context)
+          : _buildAlertListCard(context, ref, filteredAlerts),
     );
   }
 
-  Widget _buildFilterTab(
-    String label,
-    String value,
-    String selected,
-    VoidCallback onTap,
+  List<AppAlert> _filterAlerts(List<AppAlert> alerts) {
+    switch (_filter) {
+      case 'unread':
+        return alerts.where((a) => !a.read).toList();
+      case 'critical':
+        return alerts.where((a) => a.severity == AlertSeverity.critical).toList();
+      case 'warning':
+        return alerts
+            .where((a) => a.severity == AlertSeverity.warning)
+            .toList();
+      default:
+        return alerts;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Alert list: single white card, 1px dividers (reference layout)
+  // ------------------------------------------------------------------
+
+  Widget _buildAlertListCard(
+    BuildContext context,
+    WidgetRef ref,
+    List<AppAlert> alerts,
   ) {
-    final isSelected = selected == value;
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? AppTheme.surfaceContainerLowest
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-        ),
-        child: Text(
-          label,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
-            color: isSelected ? AppTheme.primary : AppTheme.onSurfaceVariant,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildAlertCard(BuildContext context, WidgetRef ref, AppAlert alert) {
-    final severityColor = _getSeverityColor(alert.severity);
-    final severityIcon = _getSeverityIcon(alert.severity);
-    final severityLabel = _getSeverityLabel(alert.severity);
-
     return Container(
-      margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
       decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppTheme.outlineVariant),
       ),
-      child: Row(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
         children: [
-          Container(
-            width: 6,
-            decoration: BoxDecoration(
-              color: severityColor,
-              borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(AppTheme.radiusMd),
-                bottomLeft: Radius.circular(AppTheme.radiusMd),
-              ),
-            ),
-          ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.all(AppTheme.spaceMd),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 28,
-                            height: 28,
-                            decoration: BoxDecoration(
-                              color: _getSeverityIconBg(alert.severity),
-                              borderRadius: BorderRadius.circular(
-                                AppTheme.radiusFull,
-                              ),
-                            ),
-                            child: Icon(
-                              severityIcon,
-                              color: severityColor,
-                              size: 18,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            severityLabel,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 1.0,
-                              color: severityColor,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Text(
-                        _formatTimeAgo(alert.createdAt),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: AppTheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    alert.message,
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w400,
-                      color: AppTheme.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    _getAlertDetail(alert),
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: AppTheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        if (alert.type == AlertType.hopperLow)
-                          Row(
-                            children: [
-                              const Icon(
-                                Icons.scale,
-                                color: AppTheme.tertiary,
-                                size: 16,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                'Level: 14% (0.4 kg)',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: AppTheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        if (alert.severity == AlertSeverity.critical)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: AppTheme.spaceSm,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppTheme.errorContainer,
-                              borderRadius: BorderRadius.circular(
-                                AppTheme.radiusFull,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 6,
-                                  height: 6,
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.error,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  'Dry-run lock on',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: AppTheme.error,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        Container(
-                          height: 36,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: AppTheme.spaceSm,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppTheme.surfaceContainer,
-                            borderRadius: BorderRadius.circular(
-                              AppTheme.radiusFull,
-                            ),
-                          ),
-                          child: TextButton(
-                            onPressed: () {
-                              ref
-                                  .read(alertRepositoryProvider)
-                                  .markAsRead(alert.id);
-                            },
-                            style: TextButton.styleFrom(
-                              foregroundColor: AppTheme.onSurface,
-                              padding: EdgeInsets.zero,
-                            ),
-                            child: const Text('Acknowledge'),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          for (var i = 0; i < alerts.length; i++) ...[
+            if (i > 0) const Divider(height: 1),
+            _AlertRow(alert: alerts[i]),
+          ],
         ],
       ),
     );
@@ -595,8 +334,9 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
     return Container(
       padding: const EdgeInsets.all(AppTheme.spaceXl),
       decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppTheme.outlineVariant),
       ),
       child: Column(
         children: [
@@ -665,7 +405,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                   ),
                 ),
                 const SizedBox(width: 6),
-                Text(
+                const Text(
                   'Coop Tranquil & Balanced',
                   style: TextStyle(
                     fontSize: 10,
@@ -678,7 +418,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
             ),
           ),
           const SizedBox(height: AppTheme.spaceSm),
-          Text(
+          const Text(
             'All good! No alerts.',
             style: TextStyle(
               fontSize: 20,
@@ -687,7 +427,7 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
             ),
           ),
           const SizedBox(height: 4),
-          Text(
+          const Text(
             'Your feed hopper, water reservoir, and automated schedules are running smoothly.',
             style: TextStyle(fontSize: 14, color: AppTheme.onSurfaceVariant),
             textAlign: TextAlign.center,
@@ -706,13 +446,13 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                   children: [
                     Text(
                       feedSiloText,
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w400,
                         color: AppTheme.primary,
                       ),
                     ),
-                    Text(
+                    const Text(
                       'Feed Silo',
                       style: TextStyle(
                         fontSize: 10,
@@ -728,13 +468,13 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                   children: [
                     Text(
                       waterTankText,
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w400,
                         color: AppTheme.secondary,
                       ),
                     ),
-                    Text(
+                    const Text(
                       'Water Tank',
                       style: TextStyle(
                         fontSize: 10,
@@ -750,13 +490,13 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                   children: [
                     Text(
                       nextFeedText,
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w400,
                         color: AppTheme.onSurface,
                       ),
                     ),
-                    Text(
+                    const Text(
                       'Next Feed',
                       style: TextStyle(
                         fontSize: 10,
@@ -774,89 +514,153 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
       ),
     );
   }
+}
 
-  List<AppAlert> _filterAlerts(List<AppAlert> alerts) {
-    switch (_filter) {
-      case 'active':
-        return alerts.where((a) => !a.read).toList();
-      case 'history':
-        return alerts.where((a) => a.read).toList();
-      default:
-        return alerts;
-    }
+/// One alert row inside the divided list card. Unread rows sit on the card
+/// surface with semibold titles; read rows drop to the page background with
+/// muted text — matching the reference read/unread treatment.
+class _AlertRow extends ConsumerWidget {
+  final AppAlert alert;
+
+  const _AlertRow({required this.alert});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final a = alert;
+    final (chipLabel, chipTone) = switch (a.severity) {
+      AlertSeverity.critical => ('CRITICAL', AppChipTone.critical),
+      AlertSeverity.warning => ('WARNING', AppChipTone.warning),
+      AlertSeverity.info => ('INFO', AppChipTone.cloud),
+    };
+    final dotColor = switch (a.severity) {
+      AlertSeverity.critical => AppTheme.error,
+      AlertSeverity.warning => AppTheme.primary,
+      AlertSeverity.info => AppTheme.secondary,
+    };
+
+    return Container(
+      color: a.read ? AppTheme.background : AppTheme.surface,
+      padding: const EdgeInsets.all(AppTheme.spaceLg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  _alertTitle(a.type),
+                  style: TextStyle(
+                    fontSize: 16,
+                    height: 22 / 16,
+                    fontWeight: a.read ? FontWeight.w500 : FontWeight.w700,
+                    color: a.read
+                        ? AppTheme.onSurfaceVariant
+                        : AppTheme.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppTheme.spaceSm),
+              AppChip(label: chipLabel, tone: chipTone),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            a.message,
+            style: const TextStyle(
+              fontSize: 14,
+              height: 20 / 14,
+              color: AppTheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: AppTheme.spaceXs),
+          Row(
+            children: [
+              if (!a.read)
+                Container(
+                  width: 6,
+                  height: 6,
+                  margin: const EdgeInsets.only(right: 6),
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              Expanded(
+                child: Text(
+                  '${_formatStamp(a.createdAt)} · ${_alertCategory(a.type)}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 16 / 12,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              if (!a.read)
+                TextButton(
+                  onPressed: () {
+                    ref.read(alertRepositoryProvider).markAsRead(a.id);
+                  },
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppTheme.primary,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 32),
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      height: 16 / 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  child: const Text('Acknowledge'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
-  Color _getSeverityColor(AlertSeverity severity) {
-    switch (severity) {
-      case AlertSeverity.info:
-        return AppTheme.primary;
-      case AlertSeverity.warning:
-        return AppTheme.tertiary;
-      case AlertSeverity.critical:
-        return AppTheme.error;
-    }
-  }
+  static String _alertTitle(AlertType type) => switch (type) {
+    AlertType.hopperLow => 'Low Hopper Feed Level',
+    AlertType.hopperEmpty => 'Feed Hopper Empty',
+    AlertType.reservoirLow => 'Reservoir Low',
+    AlertType.feedingCompleted => 'Feeding Completed',
+    AlertType.feedingFailed => 'Feeding Failed',
+    AlertType.feedingTimeout => 'Feeding Timeout',
+    AlertType.pumpTimeout => 'Pump Timeout',
+    AlertType.sensorError => 'Sensor Error',
+    AlertType.deviceOffline => 'Device Offline',
+    AlertType.deviceOnline => 'Device Online',
+  };
 
-  Color _getSeverityIconBg(AlertSeverity severity) {
-    switch (severity) {
-      case AlertSeverity.info:
-        return AppTheme.onPrimaryContainer.withValues(alpha: 0.4);
-      case AlertSeverity.warning:
-        return AppTheme.tertiaryFixed;
-      case AlertSeverity.critical:
-        return AppTheme.errorContainer;
-    }
-  }
+  static String _alertCategory(AlertType type) => switch (type) {
+    AlertType.hopperLow ||
+    AlertType.hopperEmpty => 'Feed Hopper',
+    AlertType.reservoirLow => 'Main Reservoir',
+    AlertType.feedingCompleted ||
+    AlertType.feedingFailed ||
+    AlertType.feedingTimeout => 'Feed Auger',
+    AlertType.pumpTimeout => 'Water Pump',
+    AlertType.sensorError => 'Sensors',
+    AlertType.deviceOffline ||
+    AlertType.deviceOnline => 'Device',
+  };
 
-  IconData _getSeverityIcon(AlertSeverity severity) {
-    switch (severity) {
-      case AlertSeverity.info:
-        return Icons.check_circle;
-      case AlertSeverity.warning:
-        return Icons.grain;
-      case AlertSeverity.critical:
-        return Icons.water_drop;
-    }
-  }
-
-  String _getSeverityLabel(AlertSeverity severity) {
-    switch (severity) {
-      case AlertSeverity.info:
-        return 'Completed';
-      case AlertSeverity.warning:
-        return 'Warning';
-      case AlertSeverity.critical:
-        return 'Critical';
-    }
-  }
-
-  String _getAlertDetail(AppAlert alert) {
-    switch (alert.type) {
-      case AlertType.hopperLow:
-        return 'Estimated 1 feeding remaining in the silo reservoir.';
-      case AlertType.reservoirLow:
-        return 'Pump auto-shutoff activated to prevent dry run burn-in.';
-      case AlertType.feedingCompleted:
-        return 'Tray weight reached target in 14 seconds via sunrise rule.';
-      case AlertType.feedingFailed:
-        return 'Auger jam detected, cleared automatically on reverse cycle.';
-      case AlertType.deviceOffline:
-        return 'Reconnected after 4 minutes. Cached logs synchronized.';
-      default:
-        return '';
-    }
-  }
-
-  String _formatTimeAgo(DateTime dateTime) {
-    final difference = DateTime.now().difference(dateTime);
-    if (difference.inMinutes < 1) {
-      return 'Just now';
-    } else if (difference.inMinutes < 60) {
-      return '${difference.inMinutes} min ago';
-    } else if (difference.inHours < 24) {
-      return '${difference.inHours} hour ago';
-    } else {
-      return '${difference.inDays} days ago';
-    }
+  /// "Today, 6:42 PM" / "Yesterday, 7:30 AM" / "Dec 10, 6:42 PM".
+  static String _formatStamp(DateTime dt) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(dt.year, dt.month, dt.day);
+    final h12 = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final time = '$h12:$mm ${dt.hour < 12 ? 'AM' : 'PM'}';
+    final diff = today.difference(day).inDays;
+    if (diff == 0) return 'Today, $time';
+    if (diff == 1) return 'Yesterday, $time';
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${months[dt.month - 1]} ${dt.day}, $time';
   }
 }

@@ -204,6 +204,9 @@ void main() {
         );
         await _settle(tester);
 
+        // The connection card now lives on the Diagnostics tab.
+        await tester.tap(find.text('Diagnostics'));
+        await _settle(tester);
         expect(find.text('Device Connection'), findsOneWidget);
         final callsBefore = client.telemetryCalls;
         final cloudCallsBefore = cloudRepo.getCurrentStateCalls;

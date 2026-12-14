@@ -6,172 +6,152 @@ import '../../app/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
 import '../../data/models/feed_schedule.dart';
 import '../home/dashboard_controller.dart';
+import '../home/dashboard_widgets.dart';
 
 /// Onboard feeding schedules: view/edit the up-to-8 schedule list stored on
 /// the phone and synced to the ESP32 over LAN (`/v1/schedules`). Schedules
 /// fire autonomously on the board's NTP-synced clock even when the app is
-/// disconnected. UI follows the legacy Schedule screen design.
+/// disconnected. UI follows the reference Schedules / Add Schedule designs.
 class SchedulesScreen extends ConsumerWidget {
   const SchedulesScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(feedScheduleControllerProvider);
+    final hasBanner =
+        state.esp32TimeSynced == false ||
+        state.syncStatus != FeedScheduleSyncStatus.synced;
 
     return Scaffold(
       body: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: () => ref
-              .read(feedScheduleControllerProvider.notifier)
-              .refreshFromEsp32(),
-          child: SingleChildScrollView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.all(AppTheme.spaceMd),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _buildStatusBanner(state),
-                if (state.esp32TimeSynced == false ||
-                    state.syncStatus != FeedScheduleSyncStatus.synced)
-                  const SizedBox(height: AppTheme.spaceSm),
-                const SizedBox(height: AppTheme.spaceMd),
-                _buildHeader(context, state),
-                const SizedBox(height: AppTheme.spaceMd),
-                _buildSummaryBanner(state),
-                const SizedBox(height: AppTheme.spaceLg),
-                if (state.schedules.isEmpty)
-                  _buildEmptyState()
-                else
-                  ...state.schedules.map(
-                    (s) => _buildScheduleCard(context, ref, s),
-                  ),
-                const SizedBox(height: 100), // room for FAB
-              ],
-            ),
-          ),
-        ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: state.schedules.length >= FeedSchedule.maxCount
-            ? () => AppToast.showError(
-                context,
-                'Maximum of ${FeedSchedule.maxCount} schedules reached',
-              )
-            : () => _showEditSheet(context, ref, null),
-        backgroundColor: AppTheme.primaryContainer,
-        foregroundColor: AppTheme.onPrimary,
-        tooltip: 'Add Schedule',
-        child: const Icon(Icons.add),
-      ),
-    );
-  }
-
-  // ------------------------------------------------------------------
-  // Header + summary banner (legacy Schedule screen layout)
-  // ------------------------------------------------------------------
-
-  Widget _buildHeader(BuildContext context, FeedScheduleState state) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: Column(
           children: [
-            Text(
-              'Feeding Schedule',
-              style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w400,
-                color: AppTheme.onSurface,
+            _buildHeader(state),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: () => ref
+                    .read(feedScheduleControllerProvider.notifier)
+                    .refreshFromEsp32(),
+                child: SingleChildScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (hasBanner) ...[
+                        _buildStatusBanner(state),
+                        const SizedBox(height: 12),
+                      ],
+                      if (state.schedules.isEmpty)
+                        _buildEmptyState()
+                      else
+                        _buildScheduleListCard(context, ref, state),
+                      const SizedBox(height: 16),
+                      _buildAddButton(context, ref, state),
+                    ],
+                  ),
+                ),
               ),
             ),
           ],
         ),
-        Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-          ),
-          child: Icon(
-            state.esp32TimeSynced == true ? Icons.cloud_done : Icons.cloud_off,
-            color: state.esp32TimeSynced == true
-                ? AppTheme.primary
-                : AppTheme.onSurfaceVariant,
-            size: 24,
-          ),
-        ),
-      ],
+      ),
     );
   }
 
-  Widget _buildSummaryBanner(FeedScheduleState state) {
-    final enabled = state.schedules.where((s) => s.enabled).toList();
-    // Sum the portion of every enabled schedule — an approximation since
-    // days_mask may not fire every day, but matches the legacy banner.
-    final totalPortion = enabled.fold<double>(
-      0,
-      (sum, s) => sum + s.portionGrams,
-    );
-    final portionText = totalPortion == totalPortion.roundToDouble()
-        ? '${totalPortion.round()}'
-        : totalPortion.toStringAsFixed(1);
+  // ------------------------------------------------------------------
+  // Header: title + sync chip + metadata strip (reference layout)
+  // ------------------------------------------------------------------
+
+  Widget _buildHeader(FeedScheduleState state) {
+    final (chipLabel, chipTone, chipIcon) = state.esp32TimeSynced == false
+        ? ('Clock Unsynced', AppChipTone.warning, Icons.schedule)
+        : switch (state.syncStatus) {
+            FeedScheduleSyncStatus.synced => (
+              'Synced',
+              AppChipTone.good,
+              Icons.cloud_done,
+            ),
+            FeedScheduleSyncStatus.pendingLanSync => (
+              'Pending Sync',
+              AppChipTone.warning,
+              Icons.cloud_off,
+            ),
+            FeedScheduleSyncStatus.syncing => (
+              'Syncing…',
+              AppChipTone.cloud,
+              Icons.sync,
+            ),
+            FeedScheduleSyncStatus.error => (
+              'Sync Error',
+              AppChipTone.critical,
+              Icons.error_outline,
+            ),
+          };
+
+    final now = TimeOfDay.now();
+    final h12 = now.hour % 12 == 0 ? 12 : now.hour % 12;
+    final mm = now.minute.toString().padLeft(2, '0');
+    final localTime = '$h12:$mm ${now.hour < 12 ? 'AM' : 'PM'} PHT';
 
     return Container(
-      padding: const EdgeInsets.all(AppTheme.spaceMd),
-      decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        border: Border(bottom: BorderSide(color: AppTheme.outlineVariant)),
       ),
-      child: Row(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+      child: Column(
         children: [
-          Container(
-            width: 32,
-            height: 32,
-            decoration: BoxDecoration(
-              color: AppTheme.primary.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-            ),
-            child: const Icon(Icons.grain, color: AppTheme.primary, size: 20),
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Feeding Schedules',
+                  style: TextStyle(
+                    fontSize: 22,
+                    height: 28 / 22,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.onSurface,
+                  ),
+                ),
+              ),
+              AppChip(label: chipLabel, tone: chipTone, icon: chipIcon),
+            ],
           ),
-          const SizedBox(width: AppTheme.spaceSm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          const SizedBox(height: AppTheme.spaceMd),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppTheme.spaceMd,
+              vertical: AppTheme.spaceSm,
+            ),
+            decoration: BoxDecoration(
+              color: AppTheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+              border: Border.all(color: AppTheme.outlineVariant),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  'Daily Allocation',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w500,
-                    letterSpacing: 1.0,
+                  'Local Time · $localTime',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 16 / 12,
                     color: AppTheme.onSurfaceVariant,
                   ),
                 ),
                 Text(
-                  'Total: $portionText g / feed • ${enabled.length} feedings',
-                  style: TextStyle(
-                    fontSize: 14,
+                  '${state.schedules.length} of ${FeedSchedule.maxCount} '
+                  'slots used',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 16 / 12,
                     fontWeight: FontWeight.w600,
                     color: AppTheme.onSurface,
                   ),
                 ),
               ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AppTheme.spaceSm,
-              vertical: 4,
-            ),
-            decoration: BoxDecoration(
-              color: AppTheme.primaryFixed,
-              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-            ),
-            child: Text(
-              '${enabled.length} Active',
-              style: TextStyle(fontSize: 12, color: AppTheme.onPrimaryFixed),
             ),
           ),
         ],
@@ -186,6 +166,7 @@ class SchedulesScreen extends ConsumerWidget {
       decoration: BoxDecoration(
         color: AppTheme.surfaceContainerLow,
         borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppTheme.outlineVariant),
       ),
       child: const Column(
         children: [
@@ -197,7 +178,7 @@ class SchedulesScreen extends ConsumerWidget {
           ),
           SizedBox(height: 4),
           Text(
-            'Tap + to add one. Schedules run on the ESP32 clock even '
+            'Tap Add Schedule below. Schedules run on the ESP32 clock even '
             'when this app is closed.',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 12, color: AppTheme.onSurfaceVariant),
@@ -207,8 +188,36 @@ class SchedulesScreen extends ConsumerWidget {
     );
   }
 
+  Widget _buildAddButton(
+    BuildContext context,
+    WidgetRef ref,
+    FeedScheduleState state,
+  ) {
+    return SizedBox(
+      width: double.infinity,
+      height: 48,
+      child: ElevatedButton.icon(
+        onPressed: state.schedules.length >= FeedSchedule.maxCount
+            ? () => AppToast.showError(
+                context,
+                'Maximum of ${FeedSchedule.maxCount} schedules reached',
+              )
+            : () => _showEditSheet(context, ref, null),
+        icon: const Icon(Icons.add, size: 20),
+        label: const Text('Add Schedule'),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: AppTheme.primary,
+          foregroundColor: AppTheme.onPrimary,
+          elevation: 0,
+          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          shape: const StadiumBorder(),
+        ),
+      ),
+    );
+  }
+
   // ------------------------------------------------------------------
-  // Status banners + sync bar
+  // Status banners (ESP32 clock + LAN sync)
   // ------------------------------------------------------------------
 
   Widget _buildStatusBanner(FeedScheduleState state) {
@@ -301,183 +310,41 @@ class SchedulesScreen extends ConsumerWidget {
   }
 
   // ------------------------------------------------------------------
-  // Schedule cards (legacy design)
+  // Schedule list card (single card, 1px dividers — reference layout)
   // ------------------------------------------------------------------
 
-  Widget _buildScheduleCard(
+  Widget _buildScheduleListCard(
     BuildContext context,
     WidgetRef ref,
-    FeedSchedule s,
+    FeedScheduleState state,
   ) {
-    final dimmed = !s.enabled;
-    return GestureDetector(
-      onTap: () => _showEditSheet(context, ref, s),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
-        padding: const EdgeInsets.all(AppTheme.spaceLg),
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceContainerLowest,
-          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        ),
-        child: Column(
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          _getTimeIcon(s.hour),
-                          color: dimmed
-                              ? AppTheme.onSurfaceVariant
-                              : _getTimeIconColor(s.hour),
-                          size: 18,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          s.label.isNotEmpty ? s.label : _getTimeLabel(s.hour),
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
-                            letterSpacing: 1.0,
-                            color: AppTheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      children: [
-                        Text(
-                          s.hour % 12 == 0 ? '12' : '${s.hour % 12}',
-                          style: TextStyle(
-                            fontSize: 32,
-                            fontWeight: FontWeight.w400,
-                            color: dimmed
-                                ? AppTheme.onSurfaceVariant
-                                : AppTheme.onSurface,
-                          ),
-                        ),
-                        Text(
-                          ':${s.minute.toString().padLeft(2, '0')} '
-                          '${s.hour >= 12 ? 'PM' : 'AM'}',
-                          style: TextStyle(
-                            fontSize: 16,
-                            color: AppTheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-                Switch(
-                  value: s.enabled,
-                  onChanged: (value) => ref
-                      .read(feedScheduleControllerProvider.notifier)
-                      .setScheduleEnabled(s.id, value),
-                ),
-              ],
-            ),
-            const SizedBox(height: AppTheme.spaceSm),
-            // Weekday pills S M T W T F S
-            Row(
-              children: [
-                for (var d = 0; d < 7; d++)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: _dayPill(d, s.hasDay(d), s.enabled),
-                  ),
-              ],
-            ),
-            const SizedBox(height: AppTheme.spaceMd),
-            Padding(
-              padding: const EdgeInsets.only(top: AppTheme.spaceSm),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AppTheme.spaceSm,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppTheme.primary.withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(AppTheme.radiusFull),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.scale,
-                          color: AppTheme.primary,
-                          size: 16,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'Portion: ${s.portionLabel}',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: AppTheme.primary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Row(
-                    children: [
-                      Text(
-                        'Tap to adjust',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: AppTheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      const Icon(
-                        Icons.chevron_right,
-                        color: AppTheme.onSurfaceVariant,
-                        size: 16,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+    final schedules = state.schedules;
+    return Container(
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: AppTheme.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (var i = 0; i < schedules.length; i++) ...[
+            if (i > 0) const Divider(height: 1),
+            _ScheduleRow(
+              schedule: schedules[i],
+              onTap: () => _showEditSheet(context, ref, schedules[i]),
+              onToggle: (value) => ref
+                  .read(feedScheduleControllerProvider.notifier)
+                  .setScheduleEnabled(schedules[i].id, value),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _dayPill(int wday, bool active, bool enabled) {
-    final color = active && enabled ? AppTheme.primary : AppTheme.outline;
-    return Container(
-      width: 30,
-      height: 30,
-      decoration: BoxDecoration(
-        color: active && enabled
-            ? AppTheme.primary.withValues(alpha: 0.15)
-            : AppTheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-      ),
-      alignment: Alignment.center,
-      child: Text(
-        FeedSchedule.dayLetters[wday],
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: color,
-        ),
+        ],
       ),
     );
   }
 
   // ------------------------------------------------------------------
-  // Edit sheet (legacy design, FeedSchedule-backed)
+  // Edit sheet + sync outcome (unchanged business logic)
   // ------------------------------------------------------------------
 
   void _showEditSheet(BuildContext context, WidgetRef ref, FeedSchedule? s) {
@@ -547,25 +414,158 @@ class SchedulesScreen extends ConsumerWidget {
         AppToast.showSuccess(context, '$action and synced to ESP32');
     }
   }
+}
 
-  IconData _getTimeIcon(int hour) {
-    if (hour >= 5 && hour < 12) return Icons.wb_twilight;
-    if (hour >= 12 && hour < 17) return Icons.wb_sunny;
-    return Icons.bedtime;
-  }
+/// One row of the divided schedule list card.
+class _ScheduleRow extends StatelessWidget {
+  final FeedSchedule schedule;
+  final VoidCallback onTap;
+  final ValueChanged<bool> onToggle;
 
-  Color _getTimeIconColor(int hour) {
-    if (hour >= 5 && hour < 12) return AppTheme.tertiary;
-    if (hour >= 12 && hour < 17) return AppTheme.secondary;
-    return AppTheme.primary;
-  }
+  const _ScheduleRow({
+    required this.schedule,
+    required this.onTap,
+    required this.onToggle,
+  });
 
-  String _getTimeLabel(int hour) {
-    if (hour >= 5 && hour < 12) return 'Morning feed';
-    if (hour >= 12 && hour < 17) return 'Midday snack';
-    return 'Evening meal';
+  @override
+  Widget build(BuildContext context) {
+    final s = schedule;
+    final dimmed = !s.enabled;
+    final label = s.label.isNotEmpty ? s.label : s.daysSummary;
+
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.all(AppTheme.spaceLg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: [
+                      Text(
+                        s.shortTime,
+                        style: TextStyle(
+                          fontSize: 18,
+                          height: 24 / 18,
+                          fontWeight: FontWeight.w700,
+                          color: dimmed
+                              ? AppTheme.onSurfaceVariant
+                              : AppTheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          '· $label',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            height: 20 / 14,
+                            color: AppTheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(value: s.enabled, onChanged: onToggle),
+              ],
+            ),
+            const SizedBox(height: AppTheme.spaceMd),
+            Row(
+              children: [
+                for (var d = 0; d < 7; d++)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: _DayCircle(
+                      letter: FeedSchedule.dayLetters[d],
+                      active: s.hasDay(d) && s.enabled,
+                    ),
+                  ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppTheme.spaceMd,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                  ),
+                  child: Text(
+                    s.portionLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 16 / 12,
+                      fontWeight: FontWeight.w600,
+                      color: dimmed
+                          ? AppTheme.onSurfaceVariant
+                          : AppTheme.onSurface,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                SizedBox(
+                  width: 32,
+                  height: 32,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(
+                      Icons.more_vert,
+                      size: 18,
+                      color: AppTheme.onSurfaceVariant,
+                    ),
+                    onPressed: onTap,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
+
+class _DayCircle extends StatelessWidget {
+  final String letter;
+  final bool active;
+
+  const _DayCircle({required this.letter, required this.active});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 24,
+      height: 24,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: active ? AppTheme.primary : AppTheme.surfaceContainerLow,
+        shape: BoxShape.circle,
+      ),
+      child: Text(
+        letter,
+        style: TextStyle(
+          fontSize: 12,
+          height: 16 / 12,
+          fontWeight: FontWeight.w600,
+          color: active ? AppTheme.onPrimary : AppTheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Add/Edit Schedule bottom sheet (reference "Add Schedule" design)
+// ===========================================================================
 
 class _FeedScheduleEditSheet extends StatefulWidget {
   final FeedSchedule? schedule;
@@ -586,13 +586,13 @@ class _FeedScheduleEditSheetState extends State<_FeedScheduleEditSheet> {
   late final TextEditingController _labelController;
   late TimeOfDay _time;
   late int _daysMask;
-  late int _portion;
+  late int _portion; // grams, firmware range 10-1000
   String? _error;
 
   static const int _minPortion = 10;
   static const int _maxPortion = 1000;
-  static const int _step = 25;
-  static const List<int> _presets = [50, 150, 250, 400];
+  static const int _step = 50; // 0.05 kg
+  static const List<int> _presets = [50, 100, 250, 500]; // 0.05-0.50 kg
 
   @override
   void initState() {
@@ -637,10 +637,38 @@ class _FeedScheduleEditSheetState extends State<_FeedScheduleEditSheet> {
     await widget.onSave(saved);
   }
 
-  String _timeLabel(int hour) {
-    if (hour >= 5 && hour < 12) return 'Morning feed';
-    if (hour >= 12 && hour < 17) return 'Midday snack';
-    return 'Evening meal';
+  String _timeLabel() {
+    final h12 = _time.hour % 12 == 0 ? 12 : _time.hour % 12;
+    final mm = _time.minute.toString().padLeft(2, '0');
+    return '$h12:$mm ${_time.hour >= 12 ? 'PM' : 'AM'}';
+  }
+
+  String get _portionKg => (_portion / 1000).toStringAsFixed(2);
+
+  Future<void> _pickTime() async {
+    final picked = await showModalBottomSheet<TimeOfDay>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(AppTheme.radiusXl),
+        ),
+      ),
+      builder: (sheetContext) => _TimePickerSheet(initial: _time),
+    );
+    if (picked != null) {
+      setState(() => _time = picked);
+    }
+  }
+
+  Future<void> _enterPortion() async {
+    final grams = await showDialog<int>(
+      context: context,
+      builder: (_) => _PortionKeypadDialog(initialGrams: _portion),
+    );
+    if (grams != null) {
+      setState(() => _portion = grams);
+    }
   }
 
   @override
@@ -654,335 +682,272 @@ class _FeedScheduleEditSheetState extends State<_FeedScheduleEditSheet> {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxHeight),
         child: Container(
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceContainerLowest,
-            borderRadius: const BorderRadius.vertical(
+          decoration: const BoxDecoration(
+            color: AppTheme.surface,
+            borderRadius: BorderRadius.vertical(
               top: Radius.circular(AppTheme.radiusXl),
             ),
           ),
           child: SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(
-              AppTheme.spaceLg,
-              AppTheme.spaceLg,
-              AppTheme.spaceLg,
-              AppTheme.spaceLg + bottomInset,
+              16,
+              12,
+              16,
+              24 + bottomInset,
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 48,
-                  height: 6,
-                  margin: const EdgeInsets.only(bottom: AppTheme.spaceMd),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: AppTheme.outlineStrong,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
                   ),
                 ),
+                const SizedBox(height: AppTheme.spaceMd),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          isEdit ? _timeLabel(_time.hour) : 'New schedule',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
-                            letterSpacing: 1.0,
-                            color: AppTheme.onSurfaceVariant,
-                          ),
+                    Expanded(
+                      child: Text(
+                        isEdit ? 'Edit Schedule' : 'Add Schedule',
+                        style: const TextStyle(
+                          fontSize: 18,
+                          height: 24 / 18,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.onSurface,
                         ),
-                        Text(
-                          isEdit ? 'Edit Feeding Time' : 'Add Feeding Time',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w400,
-                            color: AppTheme.onSurface,
+                      ),
+                    ),
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: IconButton(
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(
+                          Icons.close,
+                          color: AppTheme.onSurfaceVariant,
+                        ),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppTheme.spaceMd),
+
+                // Feed Time card → opens the rolling-wheel picker sheet
+                InkWell(
+                  borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                  onTap: _pickTime,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(AppTheme.spaceMd),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Feed Time',
+                              style: TextStyle(
+                                fontSize: 12,
+                                height: 16 / 12,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _timeLabel(),
+                              style: const TextStyle(
+                                fontSize: 28,
+                                height: 34 / 28,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.onSurface,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: AppTheme.surface,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: AppTheme.outlineStrong,
+                            ),
+                          ),
+                          child: const Icon(
+                            Icons.schedule,
+                            size: 22,
+                            color: AppTheme.primary,
                           ),
                         ),
                       ],
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ],
+                  ),
                 ),
-                const SizedBox(height: AppTheme.spaceLg),
+                const SizedBox(height: AppTheme.spaceMd),
 
-                // Label (optional)
+                // Label input
                 TextField(
                   controller: _labelController,
                   maxLength: 32,
                   decoration: const InputDecoration(
-                    labelText: 'Label (optional)',
+                    labelText: 'Label',
                     hintText: 'e.g. Morning feed',
-                    border: OutlineInputBorder(),
                     counterText: '',
                   ),
                 ),
                 const SizedBox(height: AppTheme.spaceMd),
 
-                // Time picker (legacy Cupertino wheel)
-                Container(
-                  padding: const EdgeInsets.all(AppTheme.spaceMd),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-                  ),
-                  child: Column(
-                    children: [
-                      Text(
-                        'Scheduled Dispense',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 1.0,
-                          color: AppTheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(
-                            Icons.schedule,
-                            color: AppTheme.primary,
-                            size: 28,
-                          ),
-                          const SizedBox(width: AppTheme.spaceSm),
-                          Text(
-                            '${_time.hour % 12 == 0 ? 12 : _time.hour % 12}:'
-                            '${_time.minute.toString().padLeft(2, '0')} '
-                            '${_time.hour >= 12 ? 'PM' : 'AM'}',
-                            style: TextStyle(
-                              fontSize: 32,
-                              fontWeight: FontWeight.w600,
-                              color: AppTheme.onSurface,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: AppTheme.spaceSm),
-                      SizedBox(
-                        height: 150,
-                        child: CupertinoDatePicker(
-                          mode: CupertinoDatePickerMode.time,
-                          use24hFormat: false,
-                          initialDateTime: DateTime(
-                            2026,
-                            1,
-                            1,
-                            _time.hour,
-                            _time.minute,
-                          ),
-                          onDateTimeChanged: (dateTime) {
-                            setState(() {
-                              _time = TimeOfDay(
-                                hour: dateTime.hour,
-                                minute: dateTime.minute,
-                              );
-                            });
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: AppTheme.spaceLg),
-
-                // Days of week
+                // Portion Weight (kg): stepper + presets + keypad entry
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'Days',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: AppTheme.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: AppTheme.spaceSm),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilterChip(
-                          label: const Text('Every Day'),
-                          selected: _daysMask == FeedSchedule.maskEveryDay,
-                          onSelected: (_) => setState(
-                            () => _daysMask = FeedSchedule.maskEveryDay,
-                          ),
-                        ),
-                        FilterChip(
-                          label: const Text('Weekdays'),
-                          selected: _daysMask == FeedSchedule.maskWeekdays,
-                          onSelected: (_) => setState(
-                            () => _daysMask = FeedSchedule.maskWeekdays,
-                          ),
-                        ),
-                        for (var d = 0; d < 7; d++)
-                          FilterChip(
-                            label: Text(FeedSchedule.dayNames[d]),
-                            selected: (_daysMask & (1 << d)) != 0,
-                            onSelected: (on) => setState(() {
-                              if (on) {
-                                _daysMask |= 1 << d;
-                              } else {
-                                _daysMask &= ~(1 << d);
-                              }
-                            }),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
-                const SizedBox(height: AppTheme.spaceLg),
-
-                // Portion stepper (legacy design, firmware 10-1000 g range)
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          'Dispense Quantity',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            color: AppTheme.onSurface,
-                          ),
-                        ),
-                        Text(
-                          'ESP32 Schedule',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
-                            letterSpacing: 1.0,
-                            color: AppTheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: AppTheme.spaceSm),
                     Container(
-                      padding: const EdgeInsets.all(8),
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(AppTheme.spaceMd),
                       decoration: BoxDecoration(
                         color: AppTheme.surfaceContainerLow,
-                        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+                        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
                       ),
                       child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          _stepButton(
-                            icon: Icons.remove,
-                            onTap: () => setState(() {
-                              _portion = (_portion - _step).clamp(
-                                _minPortion,
-                                _maxPortion,
-                              );
-                            }),
-                          ),
-                          Expanded(
-                            child: Column(
-                              children: [
-                                Text(
-                                  '$_portion',
-                                  style: TextStyle(
-                                    fontSize: 32,
-                                    fontWeight: FontWeight.w600,
-                                    color: AppTheme.onSurface,
-                                  ),
-                                ),
-                                Text(
-                                  'GRAMS',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 1.0,
-                                    color: AppTheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
+                          const Text(
+                            'Portion Weight (kg)',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 16 / 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.onSurfaceVariant,
                             ),
                           ),
-                          _stepButton(
-                            icon: Icons.add,
-                            onTap: () => setState(() {
-                              _portion = (_portion + _step).clamp(
-                                _minPortion,
-                                _maxPortion,
-                              );
-                            }),
+                          Row(
+                            children: [
+                              _portionButton(
+                                icon: Icons.remove,
+                                onTap: () => setState(() {
+                                  _portion = (_portion - _step).clamp(
+                                    _minPortion,
+                                    _maxPortion,
+                                  );
+                                }),
+                              ),
+                              const SizedBox(width: AppTheme.spaceSm),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(
+                                  AppTheme.radiusSm,
+                                ),
+                                onTap: _enterPortion,
+                                child: Container(
+                                  constraints: const BoxConstraints(
+                                    minHeight: 36,
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: AppTheme.spaceMd,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.surface,
+                                    borderRadius: BorderRadius.circular(
+                                      AppTheme.radiusSm,
+                                    ),
+                                    border: Border.all(
+                                      color: AppTheme.outlineStrong,
+                                    ),
+                                  ),
+                                  child: Center(
+                                    child: Text(
+                                      '$_portionKg kg',
+                                      style: const TextStyle(
+                                        fontSize: 16,
+                                        height: 22 / 16,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.onSurface,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: AppTheme.spaceSm),
+                              _portionButton(
+                                icon: Icons.add,
+                                onTap: () => setState(() {
+                                  _portion = (_portion + _step).clamp(
+                                    _minPortion,
+                                    _maxPortion,
+                                  );
+                                }),
+                              ),
+                            ],
                           ),
                         ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: AppTheme.spaceLg),
-
-                // Preset chips
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Portion Presets',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: 1.0,
-                        color: AppTheme.onSurfaceVariant,
                       ),
                     ),
                     const SizedBox(height: AppTheme.spaceSm),
                     Row(
                       children: _presets.map((preset) {
-                        final isSelected = _portion == preset;
+                        final selected = _portion == preset;
                         return Expanded(
                           child: Padding(
                             padding: const EdgeInsets.only(
                               right: AppTheme.spaceSm,
                             ),
-                            child: GestureDetector(
-                              onTap: () {
-                                setState(() {
-                                  _portion = preset;
-                                });
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: isSelected
-                                      ? AppTheme.primaryFixed
-                                      : AppTheme.surfaceContainerLow,
-                                  borderRadius: BorderRadius.circular(
-                                    AppTheme.radiusMd,
-                                  ),
-                                ),
-                                child: Text(
-                                  '${preset}g',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: isSelected
-                                        ? FontWeight.w600
-                                        : FontWeight.w400,
-                                    color: isSelected
-                                        ? AppTheme.onPrimaryFixed
-                                        : AppTheme.onSurface,
-                                  ),
-                                ),
-                              ),
+                            child: _presetChip(
+                              '${(preset / 1000).toStringAsFixed(2)} kg',
+                              selected: selected,
+                              onTap: () =>
+                                  setState(() => _portion = preset),
                             ),
                           ),
                         );
                       }).toList(),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppTheme.spaceMd),
+
+                // Repeat Days — S M T W T F S circles
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Repeat Days',
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 16 / 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: AppTheme.spaceSm),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        for (var d = 0; d < 7; d++)
+                          _DayToggle(
+                            letter: FeedSchedule.dayLetters[d],
+                            active: (_daysMask & (1 << d)) != 0,
+                            onTap: () => setState(() {
+                              if ((_daysMask & (1 << d)) != 0) {
+                                _daysMask &= ~(1 << d);
+                              } else {
+                                _daysMask |= 1 << d;
+                              }
+                            }),
+                          ),
+                      ],
                     ),
                   ],
                 ),
@@ -997,46 +962,64 @@ class _FeedScheduleEditSheetState extends State<_FeedScheduleEditSheet> {
                       ),
                     ),
                   ),
-                const SizedBox(height: AppTheme.spaceXl),
+                const SizedBox(height: AppTheme.spaceMd),
 
-                // Action buttons
-                SizedBox(
-                  width: double.infinity,
-                  height: 56,
-                  child: ElevatedButton(
-                    onPressed: _save,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppTheme.primaryContainer,
-                      foregroundColor: AppTheme.onPrimary,
+                // Footer: Cancel + Save
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(context),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.onSurface,
+                          backgroundColor: AppTheme.surface,
+                          side: const BorderSide(
+                            color: AppTheme.outlineStrong,
+                          ),
+                          minimumSize: const Size(0, 48),
+                          textStyle: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          shape: const StadiumBorder(),
+                        ),
+                        child: const Text('Cancel'),
+                      ),
                     ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Icon(Icons.check, size: 20),
-                        const SizedBox(width: 8),
-                        Text(isEdit ? 'Save Changes' : 'Add Schedule'),
-                      ],
+                    const SizedBox(width: AppTheme.spaceMd),
+                    Expanded(
+                      child: ElevatedButton(
+                        onPressed: _save,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppTheme.primary,
+                          foregroundColor: AppTheme.onPrimary,
+                          elevation: 0,
+                          minimumSize: const Size(0, 48),
+                          textStyle: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          shape: const StadiumBorder(),
+                        ),
+                        child: Text(isEdit ? 'Save Changes' : 'Save Schedule'),
+                      ),
                     ),
-                  ),
+                  ],
                 ),
                 if (isEdit && widget.onDelete != null) ...[
                   const SizedBox(height: AppTheme.spaceSm),
                   SizedBox(
                     width: double.infinity,
-                    height: 48,
-                    child: ElevatedButton(
+                    child: TextButton.icon(
                       onPressed: widget.onDelete,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.errorContainer,
-                        foregroundColor: AppTheme.onErrorContainer,
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        size: 18,
+                        color: AppTheme.error,
                       ),
-                      child: const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.delete, size: 20),
-                          SizedBox(width: 8),
-                          Text('Delete Schedule'),
-                        ],
+                      label: const Text(
+                        'Delete Schedule',
+                        style: TextStyle(color: AppTheme.error),
                       ),
                     ),
                   ),
@@ -1049,15 +1032,455 @@ class _FeedScheduleEditSheetState extends State<_FeedScheduleEditSheet> {
     );
   }
 
-  Widget _stepButton({required IconData icon, required VoidCallback onTap}) {
-    return Container(
-      width: 56,
-      height: 56,
-      decoration: BoxDecoration(
-        color: AppTheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+  Widget _portionButton({required IconData icon, required VoidCallback onTap}) {
+    return SizedBox(
+      width: 36,
+      height: 36,
+      child: OutlinedButton(
+        onPressed: onTap,
+        style: OutlinedButton.styleFrom(
+          foregroundColor: AppTheme.onSurface,
+          backgroundColor: AppTheme.surface,
+          side: const BorderSide(color: AppTheme.outlineStrong),
+          padding: EdgeInsets.zero,
+          minimumSize: const Size(36, 36),
+          shape: const CircleBorder(),
+        ),
+        child: Icon(icon, size: 18),
       ),
-      child: IconButton(icon: Icon(icon, size: 28), onPressed: onTap),
+    );
+  }
+
+  Widget _presetChip(
+    String label, {
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 36,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? AppTheme.primary : AppTheme.surface,
+          borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+          border: Border.all(
+            color: selected ? AppTheme.primary : AppTheme.outlineStrong,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            height: 16 / 12,
+            fontWeight: FontWeight.w600,
+            color: selected ? AppTheme.onPrimary : AppTheme.onSurface,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DayToggle extends StatelessWidget {
+  final String letter;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _DayToggle({
+    required this.letter,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 36,
+        height: 36,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: active ? AppTheme.primary : AppTheme.surfaceContainerLow,
+          shape: BoxShape.circle,
+        ),
+        child: Text(
+          letter,
+          style: TextStyle(
+            fontSize: 12,
+            height: 16 / 12,
+            fontWeight: FontWeight.w600,
+            color: active ? AppTheme.onPrimary : AppTheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Feed Time picker sheet (reference "Select Feed Time" rolling wheel)
+// ===========================================================================
+
+class _TimePickerSheet extends StatefulWidget {
+  final TimeOfDay initial;
+
+  const _TimePickerSheet({required this.initial});
+
+  @override
+  State<_TimePickerSheet> createState() => _TimePickerSheetState();
+}
+
+class _TimePickerSheetState extends State<_TimePickerSheet> {
+  late TimeOfDay _time = widget.initial;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Select Feed Time',
+                    style: TextStyle(
+                      fontSize: 16,
+                      height: 22 / 16,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.onSurface,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context, _time),
+                  child: const Text(
+                    'Done',
+                    style: TextStyle(color: AppTheme.primary),
+                  ),
+                ),
+              ],
+            ),
+            SizedBox(
+              height: 200,
+              child: CupertinoDatePicker(
+                mode: CupertinoDatePickerMode.time,
+                use24hFormat: false,
+                initialDateTime: DateTime(
+                  2026,
+                  1,
+                  1,
+                  _time.hour,
+                  _time.minute,
+                ),
+                onDateTimeChanged: (dateTime) {
+                  setState(() {
+                    _time = TimeOfDay(
+                      hour: dateTime.hour,
+                      minute: dateTime.minute,
+                    );
+                  });
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ===========================================================================
+// Portion Weight keypad dialog (reference "Enter Portion Weight" design)
+// ===========================================================================
+
+class _PortionKeypadDialog extends StatefulWidget {
+  final int initialGrams;
+
+  const _PortionKeypadDialog({required this.initialGrams});
+
+  @override
+  State<_PortionKeypadDialog> createState() => _PortionKeypadDialogState();
+}
+
+class _PortionKeypadDialogState extends State<_PortionKeypadDialog> {
+  static const double _minKg = 0.01;
+  static const double _maxKg = 1.00;
+  static const List<double> _presets = [0.05, 0.10, 0.25, 0.50];
+
+  late String _text;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _text = (widget.initialGrams / 1000).toStringAsFixed(2);
+  }
+
+  void _press(String key) {
+    setState(() {
+      _error = null;
+      if (key == 'back') {
+        if (_text.isNotEmpty) _text = _text.substring(0, _text.length - 1);
+        if (_text.isEmpty) _text = '0';
+        return;
+      }
+      if (key == '.') {
+        if (_text.contains('.')) return;
+        if (_text == '0') {
+          _text = '0.';
+        } else {
+          _text += '.';
+        }
+        return;
+      }
+      // digit
+      if (_text == '0') {
+        _text = key;
+      } else {
+        // cap at 4 significant chars (e.g. "1.00")
+        if (_text.replaceAll('.', '').length >= 4) return;
+        _text += key;
+      }
+    });
+  }
+
+  void _done() {
+    final kg = double.tryParse(_text);
+    if (kg == null || kg < _minKg || kg > _maxKg) {
+      setState(() => _error = 'Enter a value between 0.01 kg and 1.00 kg');
+      return;
+    }
+    Navigator.pop(context, (kg * 1000).round());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: AppTheme.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        side: const BorderSide(color: AppTheme.outlineVariant),
+      ),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 340),
+        child: Padding(
+          padding: const EdgeInsets.all(AppTheme.spaceLg),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Portion Weight',
+                style: TextStyle(
+                  fontSize: 16,
+                  height: 22 / 16,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Enter target feed amount in kilograms',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 16 / 12,
+                  color: AppTheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: AppTheme.spaceMd),
+              Container(
+                height: 56,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppTheme.spaceLg,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.background,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                  border: Border.all(color: AppTheme.primary, width: 2),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _text,
+                        style: const TextStyle(
+                          fontSize: 28,
+                          height: 34 / 28,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.statusGoodContainer,
+                        borderRadius: BorderRadius.circular(
+                          AppTheme.radiusFull,
+                        ),
+                      ),
+                      child: const Text(
+                        'kg',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 16 / 12,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.onStatusGoodContainer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Range: 0.01 kg – 1.00 kg',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 16 / 12,
+                  color: AppTheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: AppTheme.spaceMd),
+              Row(
+                children: _presets.map((preset) {
+                  final selected =
+                      (double.tryParse(_text) ?? -1) == preset;
+                  return Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: GestureDetector(
+                        onTap: () =>
+                            setState(() => _text = preset.toStringAsFixed(2)),
+                        child: Container(
+                          height: 36,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? AppTheme.primary
+                                : AppTheme.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(
+                              AppTheme.radiusFull,
+                            ),
+                          ),
+                          child: Text(
+                            '${preset.toStringAsFixed(2)} kg',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 16 / 12,
+                              fontWeight: FontWeight.w600,
+                              color: selected
+                                  ? AppTheme.onPrimary
+                                  : AppTheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    _error!,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.error,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: AppTheme.spaceMd),
+              // Decimal keypad: 1-9, ., 0, backspace
+              GridView.count(
+                crossAxisCount: 3,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                childAspectRatio: 2.2,
+                children: [
+                  for (final k in ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0'])
+                    _keypadKey(k),
+                  _keypadKey(
+                    'back',
+                    icon: Icons.backspace_outlined,
+                    semanticLabel: 'Backspace',
+                  ),
+                ],
+              ),
+              const SizedBox(height: AppTheme.spaceMd),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text(
+                      'Cancel',
+                      style: TextStyle(color: AppTheme.onSurfaceVariant),
+                    ),
+                  ),
+                  const SizedBox(width: AppTheme.spaceSm),
+                  ElevatedButton(
+                    onPressed: _done,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primary,
+                      foregroundColor: AppTheme.onPrimary,
+                      elevation: 0,
+                      minimumSize: const Size(0, 40),
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      textStyle: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      shape: const StadiumBorder(),
+                    ),
+                    child: const Text('Done'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _keypadKey(String key, {IconData? icon, String? semanticLabel}) {
+    return Material(
+      color: AppTheme.surface,
+      borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+      elevation: 1,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+        onTap: () => _press(key),
+        child: Center(
+          child: icon != null
+              ? Icon(icon, size: 22, color: AppTheme.onSurface)
+              : Text(
+                  key,
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.onSurface,
+                  ),
+                ),
+        ),
+      ),
     );
   }
 }

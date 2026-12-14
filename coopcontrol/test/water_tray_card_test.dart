@@ -38,11 +38,12 @@ void main() {
         ),
       );
 
-      expect(find.text('Water Tray — Float P19'), findsOneWidget);
-      expect(find.text('Water Available'), findsNWidgets(2)); // chip + row
-      expect(find.text('1'), findsNWidgets(2)); // raw + debounced
-      expect(find.text('Pump mode'), findsOneWidget);
-      expect(find.text('Idle'), findsOneWidget);
+      expect(find.text('Water Tray'), findsOneWidget);
+      expect(find.text('Float Switch P19'), findsOneWidget);
+      expect(find.text('Water Available'), findsOneWidget); // status chip
+      expect(find.text('Raw GPIO: 1'), findsOneWidget);
+      expect(find.text('Debounced: 1'), findsOneWidget);
+      expect(find.text('Pump mode: Idle'), findsOneWidget);
     });
 
     testWidgets('renders low/refilling status and pump mode label', (
@@ -63,8 +64,8 @@ void main() {
         ),
       );
 
-      expect(find.text('Low — Refilling'), findsNWidgets(2));
-      expect(find.text('Auto Refill'), findsOneWidget);
+      expect(find.text('Low — Refilling'), findsOneWidget);
+      expect(find.text('Pump mode: Auto Refill'), findsOneWidget);
     });
 
     testWidgets('degrades to dashes on old firmware (no tray fields)', (
@@ -76,9 +77,10 @@ void main() {
         ),
       );
 
-      expect(find.text('Unknown'), findsNWidgets(2));
-      expect(find.text('—'), findsNWidgets(2)); // raw + debounced
-      expect(find.text('Pump mode'), findsNothing);
+      expect(find.text('Unknown'), findsOneWidget);
+      expect(find.text('Raw GPIO: —'), findsOneWidget);
+      expect(find.text('Debounced: —'), findsOneWidget);
+      expect(find.textContaining('Pump mode'), findsNothing);
     });
   });
 }

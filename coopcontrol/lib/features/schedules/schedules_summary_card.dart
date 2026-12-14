@@ -5,8 +5,8 @@ import '../../data/models/feed_schedule.dart';
 import '../home/dashboard_controller.dart';
 import '../home/dashboard_widgets.dart';
 
-/// Home-screen summary of the onboard feeding schedules: active count,
-/// next upcoming feed (with its label), and the ESP32 sync badge.
+/// Home-screen summary of the onboard feeding schedules: the schedule rows
+/// (time, label, portion) plus the next upcoming feed and an Edit shortcut.
 /// Pure presentation — the parent watches [feedScheduleControllerProvider]
 /// and passes the state in.
 class SchedulesSummaryCard extends StatelessWidget {
@@ -35,94 +35,208 @@ class SchedulesSummaryCard extends StatelessWidget {
     return best == null || bestSchedule == null ? null : (best, bestSchedule);
   }
 
-  /// "2 of 3 schedules active" / "1 schedule active" / "No schedules set".
-  static String countLabel(FeedScheduleState state) {
-    final total = state.schedules.length;
-    if (total == 0) return 'No schedules set';
-    final enabled = state.schedules.where((s) => s.enabled).length;
-    if (enabled == total) {
-      return '$total ${total == 1 ? 'schedule' : 'schedules'} active';
-    }
-    return '$enabled of $total ${total == 1 ? 'schedule' : 'schedules'} active';
-  }
-
-  static String formatFeedTime(DateTime dt) {
-    final h12 = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-    final suffix = dt.hour < 12 ? 'AM' : 'PM';
-    final mm = dt.minute.toString().padLeft(2, '0');
-    final day = FeedSchedule.dayNames[dt.weekday % 7];
-    return '$day $h12:$mm $suffix';
+  /// Time-of-day icon matching the reference rows.
+  static IconData timeIcon(int hour) {
+    if (hour >= 5 && hour < 12) return Icons.wb_sunny;
+    if (hour >= 12 && hour < 17) return Icons.light_mode;
+    return Icons.nights_stay;
   }
 
   @override
   Widget build(BuildContext context) {
-    final schedState = state;
-    final next = nextFeed(schedState);
-    final nextLabel = next?.$2.label.trim() ?? '';
+    final next = nextFeed(state);
+    final schedules = state.schedules;
 
-    final (badgeLabel, badgeColor, badgeIcon) = switch (schedState.syncStatus) {
-      FeedScheduleSyncStatus.synced => (
-        'Synced to ESP32',
-        AppTheme.primary,
-        Icons.cloud_done,
-      ),
-      FeedScheduleSyncStatus.pendingLanSync => (
-        'Pending LAN Sync',
-        AppTheme.secondary,
-        Icons.cloud_off,
-      ),
-      FeedScheduleSyncStatus.syncing => (
-        'Syncing…',
-        AppTheme.primary,
-        Icons.sync,
-      ),
-      FeedScheduleSyncStatus.error => (
-        'Sync Error',
-        AppTheme.error,
-        Icons.error_outline,
-      ),
-    };
+    final enabled = schedules.where((s) => s.enabled).length;
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        onTap: onTap,
-        child: DashboardSensorCard(
-          icon: Icons.schedule,
-          title: 'Feeding Schedules',
-          subtitle: 'ESP32 onboard scheduler',
-          statusChip: DashboardStatusChip(
-            label: badgeLabel,
-            color: badgeColor,
-            icon: badgeIcon,
-          ),
-          metrics: [
-            DashboardMetric(
-              label: 'Schedules',
-              value: countLabel(schedState),
-              emphasized: true,
-            ),
-            DashboardMetric(
-              label: 'Next feed',
-              value: next == null ? '—' : formatFeedTime(next.$1),
-            ),
-            if (next != null)
-              DashboardMetric(
-                label: 'Next portion',
-                value: next.$2.portionLabel,
+    return DashboardCard(
+      padding: const EdgeInsets.all(AppTheme.spaceLg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  schedules.isEmpty
+                      ? 'No schedules set'
+                      : enabled == schedules.length
+                      ? '$enabled '
+                            'schedule${enabled == 1 ? '' : 's'} active'
+                      : '$enabled of ${schedules.length} schedules active',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    height: 20 / 14,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.onSurface,
+                  ),
+                ),
               ),
-            if (nextLabel.isNotEmpty)
-              DashboardMetric(label: 'Feed label', value: nextLabel),
+              _syncChip(state.syncStatus),
+            ],
+          ),
+          if (schedules.isNotEmpty) ...[
+            const SizedBox(height: AppTheme.spaceMd),
+            ...schedules.map(_buildRow),
           ],
-          footer: const [
-            Text(
-              'Runs on the ESP32 clock — works without the app',
-              style: TextStyle(fontSize: 11, color: AppTheme.onSurfaceVariant),
+          Container(
+            margin: const EdgeInsets.only(top: AppTheme.spaceMd),
+            padding: const EdgeInsets.only(top: AppTheme.spaceMd),
+            decoration: const BoxDecoration(
+              border: Border(top: BorderSide(color: AppTheme.outlineVariant)),
             ),
-          ],
-        ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    next == null
+                        ? 'Next: —'
+                        : 'Next: ${next.$1.hour % 12 == 0 ? 12 : next.$1.hour % 12}:'
+                              '${next.$1.minute.toString().padLeft(2, '0')} '
+                              '${next.$1.hour < 12 ? 'AM' : 'PM'} '
+                              '(${next.$2.portionLabel})',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      height: 16 / 12,
+                      color: AppTheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: AppTheme.spaceSm),
+                OutlinedButton.icon(
+                  onPressed: onTap,
+                  icon: const Icon(Icons.edit, size: 18),
+                  label: const Text('Edit'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTheme.onSurface,
+                    backgroundColor: AppTheme.surface,
+                    side: const BorderSide(color: AppTheme.outlineStrong),
+                    minimumSize: const Size(0, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    textStyle: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    shape: const StadiumBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
+  }
+
+  Widget _syncChip(FeedScheduleSyncStatus status) {
+    return switch (status) {
+      FeedScheduleSyncStatus.pendingLanSync => const AppChip(
+        label: 'Pending LAN Sync',
+        tone: AppChipTone.warning,
+        icon: Icons.cloud_off,
+      ),
+      FeedScheduleSyncStatus.syncing => const AppChip(
+        label: 'Syncing…',
+        tone: AppChipTone.cloud,
+        icon: Icons.sync,
+      ),
+      FeedScheduleSyncStatus.error => const AppChip(
+        label: 'Sync Error',
+        tone: AppChipTone.critical,
+        icon: Icons.error_outline,
+      ),
+      FeedScheduleSyncStatus.synced => const AppChip(
+        label: 'Synced to ESP32',
+        tone: AppChipTone.good,
+        icon: Icons.check_circle_outline,
+      ),
+    };
+  }
+
+  Widget _buildRow(FeedSchedule s) {
+    final dimmed = !s.enabled;
+    return Container(
+      margin: const EdgeInsets.only(bottom: AppTheme.spaceSm),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppTheme.spaceMd,
+        vertical: AppTheme.spaceMd,
+      ),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            timeIcon(s.hour),
+            size: 20,
+            color: dimmed ? AppTheme.onSurfaceVariant : AppTheme.primary,
+          ),
+          const SizedBox(width: AppTheme.spaceSm),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  s.shortTime,
+                  style: TextStyle(
+                    fontSize: 16,
+                    height: 22 / 16,
+                    fontWeight: FontWeight.w700,
+                    color: dimmed
+                        ? AppTheme.onSurfaceVariant
+                        : AppTheme.onSurface,
+                  ),
+                ),
+                Text(
+                  s.label.isNotEmpty ? s.label : s.daysSummary,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 16 / 12,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: AppTheme.spaceSm),
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppTheme.spaceMd,
+              vertical: 4,
+            ),
+            decoration: BoxDecoration(
+              color: AppTheme.surface,
+              borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+              border: Border.all(color: AppTheme.outlineStrong),
+            ),
+            child: Text(
+              _portionKg(s),
+              style: TextStyle(
+                fontSize: 12,
+                height: 16 / 12,
+                fontWeight: FontWeight.w600,
+                color: dimmed
+                    ? AppTheme.onSurfaceVariant
+                    : AppTheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// "0.12 kg" style portion label (reference uses kg on this card).
+  static String _portionKg(FeedSchedule s) {
+    final kg = s.portionGrams / 1000;
+    final text = kg == kg.roundToDouble()
+        ? kg.toStringAsFixed(0)
+        : kg.toStringAsFixed(2);
+    return '$text kg';
   }
 }

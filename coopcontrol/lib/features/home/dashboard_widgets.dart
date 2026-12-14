@@ -22,16 +22,7 @@ class DashboardCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: AppTheme.surfaceContainerLowest,
         borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        border: Border.all(
-          color: AppTheme.outlineVariant.withValues(alpha: 0.55),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: AppTheme.onSurface.withValues(alpha: 0.035),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
+        border: Border.all(color: AppTheme.outlineVariant),
       ),
       child: child,
     );
@@ -63,7 +54,8 @@ class DashboardSectionHeader extends StatelessWidget {
                 text: title,
                 style: const TextStyle(
                   fontSize: 18,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w700,
+                  height: 24 / 18,
                   color: AppTheme.onSurface,
                 ),
               ),
@@ -73,6 +65,7 @@ class DashboardSectionHeader extends StatelessWidget {
                   text: subtitle!,
                   style: const TextStyle(
                     fontSize: 12,
+                    height: 16 / 12,
                     color: AppTheme.onSurfaceVariant,
                   ),
                 ),
@@ -138,6 +131,84 @@ class DashboardStatusChip extends StatelessWidget {
   }
 }
 
+/// Semantic chip tones matching the reference status-container pairs.
+enum AppChipTone { good, warning, critical, cloud, neutral }
+
+/// Pill status chip used across dashboard cards, headers and list rows.
+/// [tone] picks the reference container/foreground pair; a custom
+/// [color]/[background] pair can still be supplied for one-off cases.
+class AppChip extends StatelessWidget {
+  final String label;
+  final AppChipTone tone;
+  final IconData? icon;
+  final Color? color;
+  final Color? background;
+
+  const AppChip({
+    super.key,
+    required this.label,
+    this.tone = AppChipTone.neutral,
+    this.icon,
+    this.color,
+    this.background,
+  });
+
+  (Color fg, Color bg) get _colors => switch (tone) {
+    AppChipTone.good => (
+      AppTheme.onStatusGoodContainer,
+      AppTheme.statusGoodContainer,
+    ),
+    AppChipTone.warning => (
+      AppTheme.onStatusWarningContainer,
+      AppTheme.statusWarningContainer,
+    ),
+    AppChipTone.critical => (
+      AppTheme.onStatusCriticalContainer,
+      AppTheme.statusCriticalContainer,
+    ),
+    AppChipTone.cloud => (
+      AppTheme.onStatusCloudContainer,
+      AppTheme.statusCloudContainer,
+    ),
+    AppChipTone.neutral => (AppTheme.onSurface, AppTheme.surfaceContainerLow),
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final (fg, bg) = _colors;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        color: background ?? bg,
+        borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 16, color: color ?? fg),
+            const SizedBox(width: 4),
+          ],
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                height: 16 / 12,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.1,
+                color: color ?? fg,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class DashboardMetric {
   final String label;
   final String value;
@@ -168,10 +239,7 @@ class DashboardMetricPanel extends StatelessWidget {
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppTheme.spaceMd,
-        vertical: AppTheme.spaceSm,
-      ),
+      padding: const EdgeInsets.all(AppTheme.spaceMd),
       decoration: BoxDecoration(
         color: AppTheme.surfaceContainerLow,
         borderRadius: BorderRadius.circular(AppTheme.radiusMd),
@@ -194,7 +262,7 @@ class DashboardMetricPanel extends StatelessWidget {
               ),
             ),
             if (rowIndex < rows.length - 1)
-              const Divider(height: 1, color: AppTheme.outlineVariant),
+              const SizedBox(height: AppTheme.spaceSm),
           ],
         ],
       ),
@@ -237,15 +305,17 @@ class _DashboardMetricTile extends StatelessWidget {
             text: metric.label,
             style: const TextStyle(
               fontSize: 12,
+              height: 16 / 12,
               color: AppTheme.onSurfaceVariant,
             ),
           ),
-          const SizedBox(height: 2),
+          const SizedBox(height: 4),
           _DashboardSingleLineText(
             text: metric.value,
             style: TextStyle(
-              fontSize: metric.emphasized ? 18 : 15,
-              fontWeight: FontWeight.w600,
+              fontSize: metric.emphasized ? 18 : 16,
+              height: metric.emphasized ? 24 / 18 : 22 / 16,
+              fontWeight: metric.emphasized ? FontWeight.w700 : FontWeight.w600,
               color: metric.valueColor ?? AppTheme.onSurface,
             ),
           ),
@@ -267,9 +337,9 @@ class DashboardIconTile extends StatelessWidget {
       height: 40,
       decoration: BoxDecoration(
         color: AppTheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
       ),
-      child: Icon(icon, color: AppTheme.primary, size: 22),
+      child: Icon(icon, color: AppTheme.onSurface, size: 20),
     );
   }
 }
@@ -309,8 +379,9 @@ class DashboardSensorCard extends StatelessWidget {
                     _DashboardSingleLineText(
                       text: title,
                       style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
+                        height: 22 / 16,
+                        fontWeight: FontWeight.w700,
                         color: AppTheme.onSurface,
                       ),
                     ),
@@ -319,7 +390,8 @@ class DashboardSensorCard extends StatelessWidget {
                       _DashboardSingleLineText(
                         text: subtitle!,
                         style: const TextStyle(
-                          fontSize: 11,
+                          fontSize: 12,
+                          height: 16 / 12,
                           color: AppTheme.onSurfaceVariant,
                         ),
                       ),
